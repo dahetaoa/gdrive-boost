@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """
-gdrive-patrol v3.0: Multi-Region & 3-Track Google Front End (GFE) Direct IP Patrol for Mainland China.
-Improvements over v2:
-  1. Never backfills failed probes with fake 999ms seeds — keeps previous healthy pool if live passes < min_healthy!
+gdrive-patrol: Multi-Region & 3-Track Google Front End (GFE) Direct IP Patrol for Mainland China.
+Features:
+  1. Never backfills failed probes with fake seeds — keeps previous healthy pool if live passes < min_healthy.
   2. Verifies genuine TLS SNI=www.googleapis.com + HTTP/1.1 204/200 on /generate_204 for TCPv4.
-  3. Also health-checks H3v4 and H3v6 pools via curl --http3-only (if curl supports HTTP/3), sorting by measured latency
-     and pruning dead nodes only when sufficient healthy nodes remain.
-  4. Strictly checks scp/ssh exit codes before claiming Proxy sync succeeded.
+  3. Health-checks and latency-sorts H3v4 and H3v6 pools via curl --http3-only.
 """
 import concurrent.futures
 import os
@@ -45,7 +43,6 @@ MIN_HEALTHY_TCP = 8
 OUT_FILE = "/etc/gdrive-boost/direct-ips.txt"
 H3V4_FILE = "/etc/gdrive-boost/direct-h3-v4.txt"
 H3V6_FILE = "/etc/gdrive-boost/direct-h3-v6.txt"
-HOSTS_OUT = "/etc/gdrive-boost/gdrive-direct-hosts.txt"
 
 
 def build_ssl_ctx():
@@ -211,52 +208,8 @@ def main():
     patrol_h3_file(H3V4_FILE, "h3v4", min_keep=10)
     patrol_h3_file(H3V6_FILE, "h3v6", min_keep=8)
 
-    # Publish ONLY top-4 fastest verified TCP IPs to Proxy DNS hosts
-    fastest_dns_ips = [ip for _, ip, _ in sorted(selected, key=lambda x: x[2])[:4]]
-    dns_ip_joined = " ".join(fastest_dns_ips)
-    hosts_lines = [
-        f"# Google Drive & Google APIs China Mainland Low-Latency DNS Pool (Top-4 verified, {ts})",
-        f"full:www.googleapis.com {dns_ip_joined}",
-        f"full:oauth2.googleapis.com {dns_ip_joined}",
-        f"full:drive.usercontent.google.com {dns_ip_joined}",
-        f"full:content.googleapis.com {dns_ip_joined}",
-        f"full:content-storage-download.googleapis.com {dns_ip_joined}",
-        f"full:dl.google.com {dns_ip_joined}",
-        "domain:googleusercontent.com 142.251.2.100 172.217.199.155 74.125.137.155 172.217.217.164 2607:f8b0:400e:c0c::200e 2607:f8b0:400e:c06::2004",
-    ]
-    tmp_hosts = HOSTS_OUT + ".tmp"
-    with open(tmp_hosts, "w") as f:
-        f.write("\n".join(hosts_lines) + "\n")
-    os.replace(tmp_hosts, HOSTS_OUT)
-
-    sync_key = os.environ.get("GDRIVE_PROXY_SYNC_KEY", "/etc/gdrive-boost/proxy_sync_ed25519")
-    proxy_host = os.environ.get("GDRIVE_PROXY_HOST", "root@192.168.1.2")
-    sync_status = "skipped(no key)"
-    if os.path.exists(sync_key):
-        scp_res = subprocess.run(
-            [
-                "scp", "-q", "-i", sync_key, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
-                HOSTS_OUT, f"{proxy_host}:/etc/honk/gdrive-direct-hosts.txt",
-            ],
-            check=False,
-        )
-        if scp_res.returncode != 0:
-            print(f"[gdrive-patrol] scp to Proxy failed (rc={scp_res.returncode}), skipping reload", file=sys.stderr)
-            return 1
-        ssh_res = subprocess.run(
-            [
-                "ssh", "-i", sync_key, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
-                proxy_host, "systemctl reload honk-core || systemctl restart honk-core",
-            ],
-            check=False,
-        )
-        if ssh_res.returncode != 0:
-            print(f"[gdrive-patrol] Proxy honk-core reload failed (rc={ssh_res.returncode})", file=sys.stderr)
-            return 1
-        sync_status = "synced+reloaded"
-
     dur = time.monotonic() - t_start
-    print(f"[gdrive-patrol] refreshed {len(selected)} TCP IPs ({', '.join(summary_parts)}) in {dur:.1f}s (proxy={sync_status}): {', '.join(ip_only[:6])}...")
+    print(f"[gdrive-patrol] refreshed {len(selected)} TCP IPs ({', '.join(summary_parts)}) in {dur:.1f}s: {', '.join(ip_only[:6])}...")
     return 0
 
 

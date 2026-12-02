@@ -1,6 +1,6 @@
 [Unit]
-Description=OpenList Google Drive Direct Sprinter-Freight Booster (v7.5)
-After=network-online.target docker.service
+Description=OpenList Google Drive Direct Multi-Track Accelerator
+After=network-online.target
 Wants=network-online.target
 
 [Service]
