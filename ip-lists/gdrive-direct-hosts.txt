@@ -1,0 +1,8 @@
+# Google Drive & Google APIs China Mainland Low-Latency DNS Pool (Top-4 verified, 2026-12-03 02:49:12 CST)
+full:www.googleapis.com 35.220.194.245 34.150.39.53 34.92.203.29 34.92.38.158
+full:oauth2.googleapis.com 35.220.194.245 34.150.39.53 34.92.203.29 34.92.38.158
+full:drive.usercontent.google.com 35.220.194.245 34.150.39.53 34.92.203.29 34.92.38.158
+full:content.googleapis.com 35.220.194.245 34.150.39.53 34.92.203.29 34.92.38.158
+full:content-storage-download.googleapis.com 35.220.194.245 34.150.39.53 34.92.203.29 34.92.38.158
+full:dl.google.com 35.220.194.245 34.150.39.53 34.92.203.29 34.92.38.158
+domain:googleusercontent.com 142.251.2.100 172.217.199.155 74.125.137.155 172.217.217.164 2607:f8b0:400e:c0c::200e 2607:f8b0:400e:c06::2004

@@ -1,0 +1,8 @@
+# Local benchmark telemetry dumps & build artifacts (not committed)
+benchmarks/
+gdrive-boost
+gdrive-boost-*
+*.tmp
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,37 @@
+[Unit]
+Description=OpenList Google Drive Direct Sprinter-Freight Booster (v7.5)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="GOMEMLIMIT=220MiB"
+Environment="GOGC=50"
+ExecStart=/usr/local/bin/gdrive-boost \
+  -listen :5249 \
+  -openlist-api http://127.0.0.1:5244 \
+  -openlist-token YOUR_OPENLIST_API_TOKEN \
+  -tcp-file /etc/gdrive-boost/direct-ips.txt \
+  -h3v4-file /etc/gdrive-boost/direct-h3-v4.txt \
+  -h3v6-file /etc/gdrive-boost/direct-h3-v6.txt \
+  -spool-dir /var/cache/gdrive-boost \
+  -max-slots 84 \
+  -spec-slots 12 \
+  -tcp-workers 38 \
+  -h3v4-workers 24 \
+  -h3v6-workers 22 \
+  -window-mb 320 \
+  -prefix-mb 48 \
+  -cruise-mb 4 \
+  -tcp-coalesce=true \
+  -race-head 2 \
+  -h3-lanes 2 \
+  -tcp-warm-conns 2 \
+  -rcvbuf-mb 16 \
+  -free-os-mem=false
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

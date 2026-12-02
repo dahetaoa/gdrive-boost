@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Google GFE Direct IP Patrol twice daily (daytime + evening peak)
+
+[Timer]
+OnCalendar=*-*-* 05,19:37:00
+Persistent=true
+RandomizedDelaySec=180
+
+[Install]
+WantedBy=timers.target

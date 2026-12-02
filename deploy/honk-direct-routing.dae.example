@@ -1,0 +1,18 @@
+# honk-core / dae 直连分流规则参考片段
+# 将以下规则置于代理分流组（如 Google 组）之前，保证全部直连节点流量不走代理。
+
+dns {
+    use_host: true
+    use_host: '/etc/honk/gdrive-direct-hosts.txt'
+}
+
+routing {
+    # IPv6 非 DNS 流量直通（覆盖 2607:f8b0:: HTTP/3 IPv6 节点池）
+    ipversion(6) && !dport(53) -> direct(must)
+
+    # 亚太 GCP TCPv4 网段 + Google 自有未封锁 IPv4 HTTP/3 节点强制直连
+    dip(34.92.0.0/16, 34.96.128.0/17, 34.150.0.0/17, 35.220.128.0/17, 35.241.64.0/18, 34.80.0.0/15, 35.189.160.0/19, 35.194.128.0/17, 35.229.128.0/17, 35.234.0.0/18, 35.236.128.0/18, 34.84.0.0/15, 34.146.0.0/16, 34.87.0.0/16, 136.85.112.0/20, 142.251.2.100/32, 142.251.2.102/32, 142.251.2.113/32, 172.217.199.101/32, 172.217.199.113/32, 172.217.199.139/32, 172.217.199.147/32, 172.217.199.155/32, 172.217.199.194/32, 74.125.137.155/32, 74.125.142.155/32, 172.217.217.147/32, 172.217.217.164/32, 172.217.217.194/32, 172.253.117.155/32, 172.253.122.155/32, 172.253.122.164/32, 172.253.122.200/32, 172.253.115.155/32, 172.253.115.195/32, 172.253.115.200/32) && !dport(53) -> direct(must)
+
+    # Google Drive API 域名直连兜底
+    domain(full: www.googleapis.com, full: oauth2.googleapis.com, full: drive.usercontent.google.com, full: content.googleapis.com, full: content-storage-download.googleapis.com, full: dl.google.com, suffix: googleusercontent.com) && !domain(full: oaiusercontent.com, suffix: oaiusercontent.com, suffix: claudeusercontent.com, suffix: githubusercontent.com) -> direct
+}

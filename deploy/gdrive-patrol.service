@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily Multi-Region Google GFE Direct IP Patrol & Hot-Reload
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/gdrive-patrol
