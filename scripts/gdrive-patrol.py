@@ -38,12 +38,32 @@ SSL_CTX = ssl.create_default_context()
 SSL_CTX.minimum_version = ssl.TLSVersion.TLSv1_2
 
 
-def atomic_write(path: str, text: str):
+def extract_ips(text: str):
+    return [l.split("#", 1)[0].strip() for l in text.splitlines() if l.split("#", 1)[0].strip()]
+
+
+def atomic_write(path: str, text: str) -> bool:
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                if extract_ips(f.read()) == extract_ips(text):
+                    return False
+        except OSError:
+            pass
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         f.write(text)
     os.replace(tmp, path)
+    return True
+
+
+def curl_supports_h3() -> bool:
+    try:
+        out = subprocess.run(["curl", "-V"], capture_output=True, text=True, timeout=3).stdout
+        return "HTTP3" in out or "nghttp3" in out or "quiche" in out
+    except Exception:
+        return False
 
 
 def probe_tcp_gfe(ip: str, region: str):
@@ -84,6 +104,9 @@ def probe_h3_gfe(ip: str, timeout_s: float = 2.5):
 def patrol_h3_file(file_path: str, label: str, min_keep: int):
     if not os.path.exists(file_path):
         return
+    if not curl_supports_h3():
+        print(f"[gdrive-patrol:{label}] curl lacks HTTP/3 support, skipping H3 refresh", file=sys.stderr)
+        return
     ips = []
     with open(file_path) as f:
         for line in f:
@@ -104,6 +127,9 @@ def patrol_h3_file(file_path: str, label: str, min_keep: int):
 
 
 def run_scan_h3(v6: bool, output: str, workers: int, max_ms: float) -> int:
+    if not curl_supports_h3():
+        print("[gdrive-patrol] error: installed curl does not support --http3-only", file=sys.stderr)
+        return 2
     cands = [f"{p}::{s}" for p in V6_H3_PREFIXES for s in ("200a", "200e")] if v6 else [f"{p}.{o}" for p in V4_H3_PREFIXES for o in V4_H3_OCTETS]
     label, t0 = ("h3v6" if v6 else "h3v4"), time.monotonic()
     with cf.ThreadPoolExecutor(max_workers=workers) as ex:

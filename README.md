@@ -10,12 +10,12 @@ Google Drive API（`www.googleapis.com/drive/v3/files/{id}?alt=media`）不对�
 
 ## 功能
 
-- 接入 OpenList：设为 GoogleDrive 存储的 `down_proxy_url` 后，承接网页下载和 WebDAV 302 跳转后的 `GET` / `HEAD` / `Range` / `If-Range` 请求，正文不经 OpenList 转发。
+- 接入 OpenList：设为 GoogleDrive 存储的 `down_proxy_url` 后，承接网页下载和 WebDAV 302 跳转后的 `GET` / `HEAD` / `Range` / `If-Range` 请求，正文不经 OpenList 转发；支持通过 `-openlist-token` 参数或 `OPENLIST_TOKEN` 环境变量传入令牌。
 - 三轨直连调度：同时管理 `h3v6`（IPv6 HTTP/3）、`h3v4`（IPv4 HTTP/3）和 `tcp4`（亚太 GCP IPv4 TCP HTTP/1.1）三类节点池；同地址族 HTTP/3 节点共享单个 UDP socket 与 `quic.Transport`。
-- 独立分片 `memfd` 与零拷贝发送：Linux 下每个活跃分片使用独立 `memfd`（非 Linux 回退临时文件），顺序通过 `sendfile` 发送至下游并在最后一个读写引用释放后立即关闭 fd，受单连接与全局物理驻留配额约束。
-- 连接预热与健康检测：空闲时定期向常用节点发送 `HEAD /generate_204` 保持连接；节点按 `Candidate / Healthy / Quarantined / HalfOpen` 四态管理；全部请求校验 `www.googleapis.com` TLS 证书。
-- 校验与重试：校验上游 `206` 状态、`Content-Range` 起止/总长、`identity` 编码和 `ETag` 一致性；`401` 合并刷新一次直链，`403` 读取响应体区分限流重试与配额错误。
-- 节点巡检与热重载：`scripts/gdrive-patrol.py` 统一承担 TCPv4 巡检、H3 校验排序与 `--scan-v4` / `--scan-v6` 扫描，主程序每 15 秒热重载列表。
+- 两级混合零页缓存缓冲：热前沿分片（`cur .. cur+24`）使用独立 `memfd` 并通过 `sendfile` 零拷贝发送；深窗口分片写入预分配并立即 `unlink` 的 `O_DIRECT` 临时文件（512 KiB 对齐批写/读），绕过内核页缓存并受多会话公平驻留配额约束。
+- 连接预热与健康检测：空闲时定期向常用节点发送 `HEAD /generate_204` 保持连接；节点按 `Candidate / Healthy / Quarantined / HalfOpen` 四态管理；巡航按实测吞吐加权优先分配给高吞吐节点；全部请求校验 `www.googleapis.com` TLS 证书。
+- 校验与重试：按 `sha256 → sha1 → md5` 生成强 `ETag` 并输出 `Last-Modified`，支持强 `ETag` 与日期型 `If-Range`；校验上游 `206` 状态、`Content-Range` 起止/总长、`identity` 编码和 `ETag` 一致性；`401` 合并刷新一次直链，`403` 读取响应体区分限流重试与配额错误。
+- 节点巡检与热重载：`scripts/gdrive-patrol.py` 统一承担 TCPv4 巡检、H3 校验排序与 `--scan-v4` / `--scan-v6` 扫描（启动前检查 `curl` HTTP/3 支持，IP 集合无变化时不重写），主程序每 15 秒按 mtime 热重载列表。
 
 ## 实现原理
 
@@ -24,23 +24,23 @@ Google Drive API（`www.googleapis.com/drive/v3/files/{id}?alt=media`）不对�
 2. `HEAD` 仅查询 `/api/fs/get`，返回大小、文件名与 `ETag`（文件 SHA-256）。
 3. `GET` 通过 `singleflight` 并行获取元数据与鉴权直链（缓存 40 分钟，剩余不足 15 分钟时后台刷新），校验本地 spool 可用后输出 `200/206` 响应头并立即 `Flush`。
 
-### 2. 三轨分工与自适应巡航
-- `0 ~ 24 MiB`：按 `2×256 KiB → 3×512 KiB → 6×1 MiB → 8×2 MiB` 切分，由 `h3v6` / `h3v4` 在 `t=0` 并发拉取；前 2 个 `256 KiB` 块跨地址族竞速一次。
-- `24 MiB` 之后：`tcp4` 在 `t=0` 同步起步拉取 `4 MiB` 巡航分片（Go TLS 1.3 + `SO_RCVBUF=4 MiB`）。线路可跑满时巡航全部由低 CPU 的 `tcp4` 承担；当 `tcp4` 节点不足或受线路限速且交付速率低于阈值时，H3 最多以 8 个并发槽在前沿 12 块之后辅助补齐带宽。
-- 非队首分片在 `64 KiB` 缓冲内聚合后再调用 `WriteAt`，减少 `pwrite` 系统调用与锁竞争；队首及紧邻分片（`cur .. cur+2`）收到即提交。
+### 2. 三轨分工与流式合并巡航
+- `0 ~ 24 MiB`：按 `2×256 KiB → 3×512 KiB → 6×1 MiB → 8×2 MiB` 切分，由 `h3v6` / `h3v4`（12+12 并发）在 `t=0` 并发拉取；前 2 个 `256 KiB` 块跨地址族竞速一次。
+- `24 MiB` 之后：`tcp4`（72 并发）在 `t=0` 同步起步拉取逻辑 `4 MiB` 巡航分片（Go TLS 1.3 + `SO_RCVBUF=2 MiB`）。前段 `0 ~ 96 MiB` 保持单块直拉保爬坡，之后按距队首距离将连续 `2~3` 个分片（`8~12 MiB`）合并为单次 HTTP Range 请求流式写入，摊薄 Drive 后端首字节延迟并减少上游请求数；当 `tcp4` 健康节点不足时自动由 H3 补位。
+- 热前沿分片（`cur .. cur+24`）直接写入独立 `memfd`（队首收到即提交，其余按 `64 KiB` 聚批）；深窗口分片（`> cur+24`）写入预分配的 `O_DIRECT` 临时文件（`512 KiB` 对齐聚批），不占用内核页缓存。
 
 ### 3. 窗口控制、单监督协程与后缀救援
-- 逻辑派单窗口（默认 `160 MiB`）与物理驻留上限（单连接 `160 MiB` / 全局 `208 MiB`）协同控制内存峰值，队首分片免受配额阻塞；连续两个 `250 ms` 周期检测到下游写阻塞超过 60% 时缩小窗口。
-- 每个下载会话仅运行 1 个 100 ms 监督协程统一处理请求头超时、正文停滞/慢滴超时与前沿（`cur .. cur+3` 及尾段）后缀救援，救援依据 H3 实测 EWMA 速率动态计算 ETA 并受 `3%` 投机预算约束。分片完成时立即取消同分片所有在途竞争请求。
+- 逻辑派单窗口从 `160 MiB` 起步，随已交付字节按 `160 MiB + 2×sent` 平滑线性放开至 `576 MiB`（避免开局远端流抢占前段爬坡带宽），与一级 `memfd` 驻留上限（单连接 `112 MiB` / 全局 `160 MiB`，多会话按连接数公平切分）协同工作；连续两个 `250 ms` 周期检测到下游写阻塞超过 60% 时缩小窗口。
+- 每个下载会话运行 1 个 100 ms 监督协程统一处理请求头超时、正文停滞/慢滴超时与前沿后缀救援，救援依据 TCP/H3 实测 EWMA 速率动态选择更快轨道并受投机预算约束。分片完成时立即取消同分片所有在途竞争请求；单块重试第 1 轮优先在同轨换 IP 执行。
 
 ### 4. 发送与回收
-- 下游明文 TCP 连接通过 `io.CopyN` 命中 Go `net/http` `sendfile` 路径，零用户态拷贝发送 `memfd` 数据；不支持 `ReaderFrom` 时自动回退 `ReadAt` + `Write`。
-- 单个分片发送完成且所有写引用退出后直接 `Close` 对应 `memfd`，即时释放内核页且不修改仍在发送队列中的页。
+- 热前沿 `memfd` 分片通过 `io.CopyN` 命中 Go `net/http` `sendfile` 路径零拷贝发送；`O_DIRECT` 深窗口分片通过 `512 KiB` 对齐缓冲读取后直接写出，同样不污染内核页缓存。
+- 单个分片发送完成且所有写引用退出后立即 `Close` 对应文件描述符，即时释放内存或磁盘块。
 
-## 实测开销（2 vCPU / 2 GiB RAM / 2.00 GiB 文件）
+## 实测开销（2 vCPU / 2 GiB RAM / 2.00 GiB 有线下载）
 
-- 资源开销（同机 cgroup 实测）：CPU 约 `3.7 ~ 3.9 CPU·s / GiB`（纯 TCP 巡航）；进程 `VmHWM` 约 `51 ~ 63 MiB`（空闲约 `31 ~ 41 MiB`）；cgroup 峰值内存约 `194 ~ 215 MiB`（`memfd` + Go 堆 + socket 缓冲，无磁盘页缓存堆积）。
-- 完整性与延迟：首字节约 `380 ~ 490 ms`，下载前后 SHA-256 校验一致，流量放大 `A_body` 约 `1.011× ~ 1.017×`。
+- 资源开销（同机 cgroup 实测）：CPU 约 `3.4 ~ 3.8 CPU·s / GiB`；进程 `VmHWM` 约 `71 MiB`；cgroup 峰值内存约 `189 ~ 216 MiB`。
+- 速度与完整性：首字节约 `470 ~ 630 ms`，前 `128 MiB` 爬坡约 `3.8 ~ 6.7 s`，2.00 GiB 有线均速 `64.1 ~ 73.2 MiB/s`（`538 ~ 614 Mbps`），下载前后 `SHA-256` 校验一致，流量放大 `A_body` 约 `1.011× ~ 1.016×`。
 
 ## 目录结构
 

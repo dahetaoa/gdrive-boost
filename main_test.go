@@ -43,7 +43,8 @@ func makeTestBooster(t *testing.T, cfg Config) *Booster {
 		resPool:     newResBudget(cfg.GlobalResCap),
 		metaCache:   newSFCache(func(m cachedMeta) time.Time { return m.ExpiresAt }),
 		linkCache:   newSFCache(func(l cachedLink) time.Time { return l.ExpiresAt }),
-		ioBufPool:   sync.Pool{New: func() any { return make([]byte, 64*1024) }},
+		ioBufPool:     sync.Pool{New: func() any { return alignedBuf(64 * 1024) }},
+		directBufPool: sync.Pool{New: func() any { return alignedBuf(512 * 1024) }},
 	}
 }
 
@@ -162,7 +163,7 @@ func TestUniqueOwnerConcurrentCommitAndCancel(t *testing.T) {
 		wg.Add(1)
 		go func(st int) {
 			defer wg.Done()
-			f, rel, done, err := ds.acquireSlotSpool(ds.dlCtx, 0, nil)
+			f, rel, _, done, err := ds.acquireSlotSpool(ds.dlCtx, 0, nil)
 			if err != nil || done {
 				return
 			}
@@ -281,7 +282,7 @@ func TestReadCoalescingAndResidentCapEndToEnd(t *testing.T) {
 
 	b := makeTestBooster(t, Config{
 		OpenListAPI: srv.URL, WindowBytes: 32 * 1048576, ResidentBytes: 8 * 1048576, GlobalResCap: 12 * 1048576,
-		PrefixBytes: 4 * 1048576, CruiseBytes: 4 * 1048576, TCPWorkers: 4, H3v4Workers: 2, H3v6Workers: 2,
+		PrefixBytes: 4 * 1048576, CruiseBytes: 4 * 1048576, TCPWorkers: 4, H3v4Workers: 2, H3v6Workers: 2, TCPCoalesceMax: 3,
 	})
 	b.apiClient = srv.Client()
 	for _, k := range []TrackKind{TrackTCPv4, TrackH3v4, TrackH3v6} {
@@ -385,5 +386,103 @@ func Test403RateLimitClassifiedRetryable(t *testing.T) {
 	var apiErr2 *upstreamAPIError
 	if err := validateUpstreamRange(rQuota, 0, 1023, 4096, nil); !errors.As(err, &apiErr2) || apiErr2.Retryable {
 		t.Fatalf("expected non-retryable 403, got %v", err)
+	}
+}
+
+func TestETagFallbackAndIfRange(t *testing.T) {
+	const totalSz = 4096
+	payload := bytes.Repeat([]byte("abcd"), totalSz/4)
+	const modRFC3339 = "2026-12-02T15:14:51.86Z"
+	wantLastMod := "Wed, 02 Dec 2026 15:14:51 GMT"
+
+	var srvURL string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/fs/get":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200, "data": map[string]any{
+					"name": "md5only.bin", "size": totalSz, "modified": modRFC3339,
+					"hash_info": map[string]string{"md5": "0123456789abcdef"},
+				},
+			})
+		case "/api/fs/link":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200, "data": map[string]any{"url": srvURL + "/raw", "header": map[string][]string{}},
+			})
+		case "/raw":
+			s, e, _, _ := parseRange(r.Header.Get("Range"), totalSz)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, totalSz))
+			w.Header().Set("Content-Length", strconv.FormatInt(e-s+1, 10))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[s : e+1])
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	b := makeTestBooster(t, Config{OpenListAPI: srv.URL, WindowBytes: 16 * 1048576, PrefixBytes: 4 * 1048576, CruiseBytes: 4 * 1048576, TCPWorkers: 2, H3v4Workers: 1, H3v6Workers: 1})
+	b.apiClient = srv.Client()
+	for _, k := range []TrackKind{TrackTCPv4, TrackH3v4, TrackH3v6} {
+		b.tracks[k].eps = []*endpoint{{ip: "127.0.0.1", track: k, state: StateHealthy, rts: []http.RoundTripper{srv.Client().Transport}}}
+		b.tracks[k].refreshHealthyCount()
+	}
+
+	boostSrv := httptest.NewServer(b)
+	defer boostSrv.Close()
+
+	// 1. Matching strong MD5 ETag -> 206 Partial Content
+	req1, _ := http.NewRequest("GET", boostSrv.URL+"/GoogleDrive/md5only.bin", nil)
+	req1.Header.Set("Range", "bytes=100-199")
+	req1.Header.Set("If-Range", `"0123456789abcdef"`)
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusPartialContent || resp1.Header.Get("ETag") != `"0123456789abcdef"` || resp1.Header.Get("Last-Modified") != wantLastMod {
+		t.Fatalf("strong ETag If-Range failed: status=%d etag=%q lm=%q", resp1.StatusCode, resp1.Header.Get("ETag"), resp1.Header.Get("Last-Modified"))
+	}
+
+	// 2. Matching Last-Modified HTTP-date -> 206 Partial Content
+	req2, _ := http.NewRequest("GET", boostSrv.URL+"/GoogleDrive/md5only.bin", nil)
+	req2.Header.Set("Range", "bytes=100-199")
+	req2.Header.Set("If-Range", wantLastMod)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusPartialContent {
+		t.Fatalf("Last-Modified If-Range failed: status=%d", resp2.StatusCode)
+	}
+
+	// 3. Mismatched or weak If-Range -> 200 OK full file
+	req3, _ := http.NewRequest("GET", boostSrv.URL+"/GoogleDrive/md5only.bin", nil)
+	req3.Header.Set("Range", "bytes=100-199")
+	req3.Header.Set("If-Range", `W/"0123456789abcdef"`)
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || len(body3) != totalSz {
+		t.Fatalf("weak If-Range should fall back to 200 full: status=%d len=%d", resp3.StatusCode, len(body3))
+	}
+}
+
+func TestFairMultiSessionResidentQuota(t *testing.T) {
+	b := makeTestBooster(t, Config{ResidentBytes: 160 * 1048576, GlobalResCap: 208 * 1048576})
+	ds, cancel := makeTestSession(b, 0, 16*1048576, []chunkTask{{idx: 0, start: 0, end: 4*1048576 - 1}}, 0)
+	defer cancel()
+	b.activeDLs.Store(1)
+	if got := ds.perSessionResCap(); got != 160*1048576 {
+		t.Fatalf("1 DL cap=%d, want 160MiB", got)
+	}
+	b.activeDLs.Store(2)
+	if got := ds.perSessionResCap(); got != 104*1048576 {
+		t.Fatalf("2 DL fair cap=%d, want 104MiB", got)
 	}
 }

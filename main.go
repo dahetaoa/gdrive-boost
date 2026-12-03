@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -61,14 +62,15 @@ const (
 )
 
 type Config struct {
-	Listen, OpenListAPI, OpenListTok             string
-	TCPFile, H3v4File, H3v6File, SpoolDir        string
-	MaxSlots, SpecSlots                          int
-	TCPWorkers, H3v4Workers, H3v6Workers         int
-	WindowBytes, ResidentBytes, GlobalResCap     int64
-	PrefixBytes, CruiseBytes                     int64
-	FreeOSMem                                    bool
-	RaceHead, H3Lanes, TCPWarmConns, RcvBufBytes int
+	Listen, OpenListAPI, OpenListTok, CORSOrigin       string
+	TCPFile, H3v4File, H3v6File, SpoolDir              string
+	MaxSlots, SpecSlots                                int
+	TCPWorkers, H3v4Workers, H3v6Workers               int
+	WindowBytes, ResidentBytes, GlobalResCap           int64
+	PrefixBytes, CruiseBytes                           int64
+	FreeOSMem                                          bool
+	RaceHead, H3Lanes, TCPWarmConns, RcvBufBytes       int
+	TCPCoalesceMax, H3CruiseCap                        int
 }
 
 type linkResp struct {
@@ -190,13 +192,13 @@ func makeTCPTransport(targetIP string, rcvBuf int) *http.Transport {
 		},
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, ClientSessionCache: sharedTLSCache},
 		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
-		MaxIdleConns:          24,
-		MaxIdleConnsPerHost:   16,
+		MaxIdleConns:          96,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       75 * time.Second,
 		TLSHandshakeTimeout:   2800 * time.Millisecond,
 		ResponseHeaderTimeout: 5500 * time.Millisecond,
 		DisableCompression:    true,
-		ReadBufferSize:        32 * 1024,
+		ReadBufferSize:        64 * 1024,
 		WriteBufferSize:       8 * 1024,
 	}
 }
@@ -496,7 +498,7 @@ func (tp *trackPool) pickAcquire(excludeIP string, sprint, allowHalfOpen bool) (
 		}
 	}
 	if len(healthy) > 0 {
-		top := min(len(healthy), max(6, (len(healthy)*3)/4))
+		top := min(3, len(healthy))
 		if sprint {
 			sort.Slice(healthy, func(i, j int) bool { return healthy[i].sprintKey > healthy[j].sprintKey })
 			top = min(4, len(healthy))
@@ -518,17 +520,17 @@ func (tp *trackPool) pickAcquire(excludeIP string, sprint, allowHalfOpen bool) (
 }
 
 type cachedLink struct {
-	URL        string
-	Header     map[string][]string
-	ExpiresAt  time.Time
-	Refreshing bool
+	URL          string
+	Header       map[string][]string
+	ExpiresAt    time.Time
+	RefreshAfter time.Time
 }
 
 type cachedMeta struct {
-	Size       int64
-	Name, ETag string
-	IsDir      bool
-	ExpiresAt  time.Time
+	Size                     int64
+	Name, ETag, LastModified string
+	IsDir                    bool
+	ExpiresAt                time.Time
 }
 
 type inflightCall[T any] struct {
@@ -656,6 +658,14 @@ func (rb *resBudget) wake() {
 	}
 }
 
+func (rb *resBudget) add(n int64) {
+	if rb != nil && n > 0 {
+		rb.mu.Lock()
+		rb.used += n
+		rb.mu.Unlock()
+	}
+}
+
 func (rb *resBudget) release(n int64) {
 	if rb != nil && n > 0 {
 		rb.mu.Lock()
@@ -675,6 +685,7 @@ type Booster struct {
 	metaCache              sfCache[cachedMeta]
 	linkCache              sfCache[cachedLink]
 	ioBufPool              sync.Pool
+	directBufPool          sync.Pool
 	activeDLs              atomic.Int64
 	dlSeq                  atomic.Uint64
 	metricsMu              sync.Mutex
@@ -708,6 +719,17 @@ func parseIPListFile(filePath string, wantV6 bool) ([]string, time.Time, error) 
 	return out, st.ModTime(), nil
 }
 
+func alignedBuf(size int) []byte {
+	const align = 4096
+	raw := make([]byte, size+align)
+	rem := int(uintptr(unsafe.Pointer(&raw[0])) & (align - 1))
+	off := 0
+	if rem != 0 {
+		off = align - rem
+	}
+	return raw[off : off+size : off+size]
+}
+
 func newBooster(cfg Config) *Booster {
 	_ = os.MkdirAll(cfg.SpoolDir, 0755)
 	if cfg.ResidentBytes <= 0 {
@@ -731,7 +753,8 @@ func newBooster(cfg Config) *Booster {
 		resPool:     newResBudget(cfg.GlobalResCap),
 		metaCache:   newSFCache(func(m cachedMeta) time.Time { return m.ExpiresAt }),
 		linkCache:   newSFCache(func(l cachedLink) time.Time { return l.ExpiresAt }),
-		ioBufPool:   sync.Pool{New: func() any { return make([]byte, 64*1024) }},
+		ioBufPool:     sync.Pool{New: func() any { return alignedBuf(64 * 1024) }},
+		directBufPool: sync.Pool{New: func() any { return alignedBuf(512 * 1024) }},
 	}
 	b.reloadAllTracks(true)
 	go func() {
@@ -811,14 +834,18 @@ func (b *Booster) reloadTrack(tp *trackPool, initial bool) {
 	if tp.file == "" {
 		return
 	}
-	ips, mt, err := parseIPListFile(tp.file, tp.kind == TrackH3v6)
-	if err != nil || len(ips) == 0 {
+	st, err := os.Stat(tp.file)
+	if err != nil {
 		return
 	}
 	tp.mu.RLock()
-	same := !initial && mt.Equal(tp.modTime) && len(tp.eps) > 0
+	same := !initial && st.ModTime().Equal(tp.modTime) && len(tp.eps) > 0
 	tp.mu.RUnlock()
 	if same {
+		return
+	}
+	ips, mt, err := parseIPListFile(tp.file, tp.kind == TrackH3v6)
+	if err != nil || len(ips) == 0 {
 		return
 	}
 	var bus *sharedUDPBus
@@ -894,40 +921,37 @@ func (b *Booster) callOpenList(ctx context.Context, ep string, bodyObj, out any)
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-func (b *Booster) ensureCaches() {
-	if b.metaCache.entries == nil {
-		b.metaCache = newSFCache(func(m cachedMeta) time.Time { return m.ExpiresAt })
-	}
-	if b.linkCache.entries == nil {
-		b.linkCache = newSFCache(func(l cachedLink) time.Time { return l.ExpiresAt })
-	}
-}
-
 func (b *Booster) getMeta(ctx context.Context, reqPath string) (cachedMeta, error) {
-	b.ensureCaches()
 	return b.metaCache.do(ctx, reqPath, false, nil, func() (cachedMeta, error) {
 		var gResp getResp
 		if err := b.callOpenList(context.Background(), "/api/fs/get", map[string]any{"path": reqPath}, &gResp); err != nil || gResp.CodeAlt != 200 {
 			return cachedMeta{}, fmt.Errorf("openlist get failed: %v (%s)", err, gResp.Message)
 		}
-		etag := ""
-		if sha := strings.TrimSpace(gResp.Data.HashInfo["sha256"]); sha != "" {
-			etag = fmt.Sprintf(`"%s"`, sha)
-		} else if gResp.Data.Modified != "" {
+		etag, lastMod := "", ""
+		for _, k := range []string{"sha256", "sha1", "md5"} {
+			if h := strings.TrimSpace(gResp.Data.HashInfo[k]); h != "" {
+				etag = fmt.Sprintf(`"%s"`, h)
+				break
+			}
+		}
+		if etag == "" && gResp.Data.Modified != "" {
 			etag = fmt.Sprintf(`W/"%d-%s"`, gResp.Data.Size, gResp.Data.Modified)
+		}
+		if tm, err := time.Parse(time.RFC3339Nano, gResp.Data.Modified); err == nil {
+			lastMod = tm.UTC().Format(http.TimeFormat)
 		}
 		return cachedMeta{
 			Size: gResp.Data.Size, Name: gResp.Data.Name, IsDir: gResp.Data.IsDir,
-			ETag: etag, ExpiresAt: time.Now().Add(2 * time.Minute),
+			ETag: etag, LastModified: lastMod, ExpiresAt: time.Now().Add(5 * time.Minute),
 		}, nil
 	})
 }
 
 func (b *Booster) getLink(ctx context.Context, reqPath string, forceRefresh bool) (cachedLink, error) {
-	b.ensureCaches()
 	onHit := func(cl *cachedLink) {
-		if time.Until(cl.ExpiresAt) < 15*time.Minute && !cl.Refreshing {
-			cl.Refreshing = true
+		now := time.Now()
+		if time.Until(cl.ExpiresAt) < 15*time.Minute && now.After(cl.RefreshAfter) {
+			cl.RefreshAfter = now.Add(60 * time.Second)
 			go func(p string) {
 				rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
@@ -1074,7 +1098,7 @@ func parseRange(hdr string, size int64) (int64, int64, bool, error) {
 	return start, end, true, nil
 }
 
-func setDownloadHeaders(w http.ResponseWriter, fileName, etag string) {
+func setDownloadHeaders(w http.ResponseWriter, fileName, etag, lastMod string) {
 	safe := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' {
 			return '_'
@@ -1086,6 +1110,9 @@ func setDownloadHeaders(w http.ResponseWriter, fileName, etag string) {
 	}
 	if etag != "" {
 		w.Header().Set("ETag", etag)
+	}
+	if lastMod != "" {
+		w.Header().Set("Last-Modified", lastMod)
 	}
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -1147,10 +1174,14 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	corsOrigin := b.cfg.CORSOrigin
+	if corsOrigin == "" {
+		corsOrigin = "*"
+	}
+	w.Header().Set("Access-Control-Allow-Origin", corsOrigin)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Range, If-Range, Authorization, Content-Type")
-	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag, X-Download-ID")
+	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag, Last-Modified, X-Download-ID")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -1189,7 +1220,7 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fileName = path.Base(reqPath)
 	}
 	if r.Method == http.MethodHead || meta.Size == 0 {
-		setDownloadHeaders(w, fileName, meta.ETag)
+		setDownloadHeaders(w, fileName, meta.ETag, meta.LastModified)
 		w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
 		w.WriteHeader(http.StatusOK)
 		return
@@ -1198,7 +1229,9 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rangeHdr := r.Header.Get("Range")
 	if ifRange := strings.TrimSpace(r.Header.Get("If-Range")); ifRange != "" && rangeHdr != "" {
-		if strings.HasPrefix(ifRange, "W/") || meta.ETag == "" || ifRange != meta.ETag {
+		etagMatch := !strings.HasPrefix(ifRange, "W/") && meta.ETag != "" && !strings.HasPrefix(meta.ETag, "W/") && ifRange == meta.ETag
+		dateMatch := meta.LastModified != "" && ifRange == meta.LastModified
+		if !etagMatch && !dateMatch {
 			rangeHdr = ""
 		}
 	}
@@ -1215,9 +1248,10 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = probeSpool.Close()
 
-	dlID := fmt.Sprintf("dl-%d-%d", time.Now().UnixMilli(), b.dlSeq.Add(1))
+	seq := b.dlSeq.Add(1)
+	dlID := fmt.Sprintf("dl-%d-%d", time.Now().UnixMilli(), seq)
 	w.Header().Set("X-Download-ID", dlID)
-	setDownloadHeaders(w, fileName, meta.ETag)
+	setDownloadHeaders(w, fileName, meta.ETag, meta.LastModified)
 	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
 	if isPartial {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, meta.Size))
@@ -1231,7 +1265,12 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.activeDLs.Add(1)
 	defer func() {
 		if b.activeDLs.Add(-1) == 0 && b.cfg.FreeOSMem {
-			go debug.FreeOSMemory()
+			go func(mySeq uint64) {
+				time.Sleep(8 * time.Second)
+				if b.activeDLs.Load() == 0 && b.dlSeq.Load() == mySeq {
+					debug.FreeOSMemory()
+				}
+			}(seq)
 		}
 	}()
 	b.serveDownload(ctx, w, rc, r.RemoteAddr, reqPath, dlID, fileName, meta, link, start, end, tReq, metaLinkMs)
@@ -1240,41 +1279,57 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func main() {
 	listen := flag.String("listen", ":5249", "listen address")
 	olistAPI := flag.String("openlist-api", "http://127.0.0.1:5244", "OpenList local base URL")
-	olistTok := flag.String("openlist-token", "", "OpenList API token")
+	olistTok := flag.String("openlist-token", "", "OpenList API token (or OPENLIST_TOKEN env)")
+	corsOrigin := flag.String("cors-origin", "*", "Access-Control-Allow-Origin header value")
 	tcpFile := flag.String("tcp-file", "/etc/gdrive-boost/direct-ips.txt", "direct APAC GCP IPv4 TCP GFE pool")
 	h3v4File := flag.String("h3v4-file", "/etc/gdrive-boost/direct-h3-v4.txt", "direct Google IPv4 HTTP/3 GFE pool")
 	h3v6File := flag.String("h3v6-file", "/etc/gdrive-boost/direct-h3-v6.txt", "direct Google IPv6 HTTP/3 GFE pool")
 	spoolDir := flag.String("spool-dir", "/var/cache/gdrive-boost", "fallback spool directory")
-	maxSlots := flag.Int("max-slots", 72, "global active upstream request slot cap")
-	specSlots := flag.Int("spec-slots", 8, "global speculative/rescue slot cap")
-	tcpWorkers := flag.Int("tcp-workers", 48, "per-download TCPv4 freight workers")
-	h3v4Workers := flag.Int("h3v4-workers", 8, "per-download H3v4 sprinter workers")
-	h3v6Workers := flag.Int("h3v6-workers", 8, "per-download H3v6 sprinter workers")
-	windowMB := flag.Int64("window-mb", 160, "logical dispatch lookahead window in MiB")
-	residentMB := flag.Int64("resident-mb", 160, "per-download physical spool residency cap in MiB")
-	globalResMB := flag.Int64("global-resident-mb", 208, "process-wide physical spool residency cap in MiB")
+	maxSlots := flag.Int("max-slots", 96, "global active upstream request slot cap")
+	specSlots := flag.Int("spec-slots", 12, "global speculative/rescue slot cap")
+	tcpWorkers := flag.Int("tcp-workers", 72, "per-download TCPv4 freight workers")
+	h3v4Workers := flag.Int("h3v4-workers", 12, "per-download H3v4 sprinter workers")
+	h3v6Workers := flag.Int("h3v6-workers", 12, "per-download H3v6 sprinter workers")
+	windowMB := flag.Int64("window-mb", 576, "logical dispatch lookahead window in MiB")
+	residentMB := flag.Int64("resident-mb", 112, "per-download Tier-1 memfd residency cap in MiB")
+	globalResMB := flag.Int64("global-resident-mb", 160, "process-wide Tier-1 memfd residency cap in MiB")
 	prefixMB := flag.Int64("prefix-mb", 24, "H3 sprinter prefix in MiB before TCPv4 cruise starts")
 	cruiseMB := flag.Int64("cruise-mb", 4, "logical cruise chunk size in MiB")
 	raceHead := flag.Int("race-head", 2, "initial 256KiB head chunks to cross-track race")
 	h3Lanes := flag.Int("h3-lanes", 1, "HTTP/3 client lanes per H3 IP on shared UDP transport")
-	tcpWarmConns := flag.Int("tcp-warm-conns", 3, "warm TCP+TLS connections per top TCP IP")
-	rcvBufMB := flag.Int("rcvbuf-mb", 4, "TCP SO_RCVBUF in MiB (0 = kernel autotuning)")
+	tcpWarmConns := flag.Int("tcp-warm-conns", 4, "warm TCP+TLS connections per top TCP IP")
+	rcvBufMB := flag.Int("rcvbuf-mb", 0, "deprecated: TCP SO_RCVBUF in MiB (overrides -rcvbuf-kb when >0)")
+	rcvBufKB := flag.Int("rcvbuf-kb", 2048, "TCP SO_RCVBUF in KiB (0 = kernel autotuning)")
 	freeOSMem := flag.Bool("free-os-mem", true, "return idle heap pages to OS when downloads finish")
-	_ = flag.Bool("tcp-coalesce", false, "deprecated compatibility flag")
+	tcpCoalesce := flag.Bool("tcp-coalesce", true, "enable TCPv4 cruise range coalescing")
+	tcpCoalesceMax := flag.Int("tcp-coalesce-max", 3, "max consecutive cruise chunks coalesced per TCPv4 request")
+	h3CruiseCap := flag.Int("h3-cruise-cap", 0, "max H3 adaptive cruise slots when TCPv4 is healthy (0 = TCPv4-only cruise)")
 	legacyChunkMB := flag.Int64("chunk-mb", 0, "deprecated alias for -cruise-mb")
 	flag.Parse()
+	if *olistTok == "" {
+		*olistTok = os.Getenv("OPENLIST_TOKEN")
+	}
 	if *legacyChunkMB > 0 && *cruiseMB == 4 {
 		*cruiseMB = *legacyChunkMB
 	}
+	coalMax := max(1, *tcpCoalesceMax)
+	if !*tcpCoalesce {
+		coalMax = 1
+	}
+	rcvBytes := *rcvBufKB * 1024
+	if *rcvBufMB > 0 {
+		rcvBytes = *rcvBufMB * 1048576
+	}
 	cfg := Config{
-		Listen: *listen, OpenListAPI: strings.TrimRight(*olistAPI, "/"), OpenListTok: *olistTok,
+		Listen: *listen, OpenListAPI: strings.TrimRight(*olistAPI, "/"), OpenListTok: *olistTok, CORSOrigin: *corsOrigin,
 		TCPFile: *tcpFile, H3v4File: *h3v4File, H3v6File: *h3v6File, SpoolDir: *spoolDir,
 		MaxSlots: max(4, *maxSlots), SpecSlots: max(1, *specSlots),
 		TCPWorkers: *tcpWorkers, H3v4Workers: *h3v4Workers, H3v6Workers: *h3v6Workers,
 		WindowBytes: max(int64(32), *windowMB) * 1048576, ResidentBytes: max(int64(24), *residentMB) * 1048576,
 		GlobalResCap: max(int64(32), *globalResMB) * 1048576, PrefixBytes: max(int64(4), *prefixMB) * 1048576,
 		CruiseBytes: max(int64(1), *cruiseMB) * 1048576, RaceHead: *raceHead, H3Lanes: max(1, *h3Lanes),
-		TCPWarmConns: max(1, *tcpWarmConns), RcvBufBytes: *rcvBufMB * 1048576, FreeOSMem: *freeOSMem,
+		TCPWarmConns: max(1, *tcpWarmConns), RcvBufBytes: rcvBytes, FreeOSMem: *freeOSMem,
+		TCPCoalesceMax: coalMax, H3CruiseCap: max(0, *h3CruiseCap),
 	}
 	srv := &http.Server{Addr: cfg.Listen, Handler: newBooster(cfg), ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("[gdrive-boost %s] listening on %s (win=%dM, resCap=%d/%dM, slots=%d+%d, workers tcp=%d/h3v4=%d/h3v6=%d)",
