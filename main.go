@@ -31,7 +31,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-const appVersion = "v8.0"
+const appVersion = "v8.1"
 
 type (
 	TrackKind     string
@@ -192,8 +192,8 @@ func makeTCPTransport(targetIP string, rcvBuf int) *http.Transport {
 		},
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, ClientSessionCache: sharedTLSCache},
 		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
-		MaxIdleConns:          96,
-		MaxIdleConnsPerHost:   32,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   48,
 		IdleConnTimeout:       75 * time.Second,
 		TLSHandshakeTimeout:   2800 * time.Millisecond,
 		ResponseHeaderTimeout: 5500 * time.Millisecond,
@@ -334,16 +334,20 @@ func (ep *endpoint) recordBusinessSuccess(bytesRead int64, ttfb, total time.Dura
 	effMBps := (float64(bytesRead) / 1048576.0) / max(0.01, total.Seconds())
 	bodyMBps := min(45.0, (float64(bytesRead)/1048576.0)/max(0.005, (total-ttfb).Seconds()))
 	ep.mu.Lock()
+	minSample := int64(512 * 1024)
+	if ep.track != TrackTCPv4 {
+		minSample = 256 * 1024
+	}
 	if ep.totalOK == 0 {
 		ep.ewmaTTFBms = ttfbMs
-		if bytesRead >= 1048576 {
+		if bytesRead >= minSample {
 			ep.ewmaBodyMBps, ep.ewmaEffMBps = bodyMBps, effMBps
 		}
 	} else {
-		ep.ewmaTTFBms = 0.72*ep.ewmaTTFBms + 0.28*ttfbMs
-		if bytesRead >= 1048576 {
-			ep.ewmaBodyMBps = 0.70*ep.ewmaBodyMBps + 0.30*bodyMBps
-			ep.ewmaEffMBps = 0.70*ep.ewmaEffMBps + 0.30*effMBps
+		ep.ewmaTTFBms = 0.65*ep.ewmaTTFBms + 0.35*ttfbMs
+		if bytesRead >= minSample {
+			ep.ewmaBodyMBps = 0.60*ep.ewmaBodyMBps + 0.40*bodyMBps
+			ep.ewmaEffMBps = 0.60*ep.ewmaEffMBps + 0.40*effMBps
 		}
 	}
 	ep.state, ep.failStreak, ep.halfOpenInFlight = StateHealthy, 0, false
@@ -356,13 +360,25 @@ func (ep *endpoint) recordBusinessSuccess(bytesRead int64, ttfb, total time.Dura
 	ep.mu.Unlock()
 }
 
+func (ep *endpoint) recordSlowLoss(killed bool) {
+	ep.mu.Lock()
+	if killed {
+		ep.ewmaEffMBps = max(0.20, ep.ewmaEffMBps*0.60)
+		ep.ewmaBodyMBps = max(0.25, ep.ewmaBodyMBps*0.60)
+	} else {
+		ep.ewmaEffMBps = max(0.25, ep.ewmaEffMBps*0.88)
+		ep.ewmaBodyMBps = max(0.35, ep.ewmaBodyMBps*0.88)
+	}
+	ep.mu.Unlock()
+}
+
 func (ep *endpoint) recordTransportFailure(wasHalfOpen bool) {
 	ep.mu.Lock()
 	ep.failStreak++
 	ep.totalFail++
 	ep.totalReqs++
 	ep.halfOpenInFlight = false
-	ep.ewmaEffMBps, ep.ewmaBodyMBps = max(0.15, ep.ewmaEffMBps*0.72), max(0.20, ep.ewmaBodyMBps*0.75)
+	ep.ewmaEffMBps, ep.ewmaBodyMBps = max(0.15, ep.ewmaEffMBps*0.50), max(0.20, ep.ewmaBodyMBps*0.50)
 	if wasHalfOpen || ep.failStreak >= 3 {
 		ep.state = StateQuarantined
 		ep.quarantineUntil = time.Now().Add(min(120*time.Second, time.Duration(15<<min(max(0, ep.failStreak-3), 3))*time.Second))
@@ -396,8 +412,20 @@ func (ep *endpoint) snapshot(now time.Time) epSnapshot {
 		}
 	}
 	inF := ep.inFlight.Load()
-	sprintKey := (1000.0 / max(150.0, ttfb)) * math.Sqrt(max(0.4, body)) * warmS / (1.0 + 0.35*float64(inF))
-	freightKey := max(0.2, eff) * math.Sqrt(max(0.4, body)) * warmF / (1.0 + 0.25*float64(inF))
+	slowPen := 1.0
+	if ep.track == TrackTCPv4 {
+		if body < 0.8 {
+			slowPen = 0.04
+		} else if body < 1.5 {
+			slowPen = 0.22
+		} else if body < 2.2 {
+			slowPen = 0.60
+		}
+	} else if ep.track != TrackTCPv4 && body < 0.5 {
+		slowPen = 0.15
+	}
+	sprintKey := (1000.0 / max(150.0, ttfb)) * max(0.4, body) * warmS * slowPen / (1.0 + 0.28*float64(inF))
+	freightKey := max(0.2, eff) * max(0.4, body) * warmF * slowPen / (1.0 + 0.14*float64(inF))
 	if st == StateCandidate {
 		sprintKey, freightKey = sprintKey*0.85, freightKey*0.85
 	} else if st == StateQuarantined {
@@ -473,7 +501,7 @@ func tryClaimHalfOpen(cands []*endpoint, now time.Time) (*endpoint, func(), bool
 	return nil, nil, false
 }
 
-func (tp *trackPool) pickAcquire(excludeIP string, sprint, allowHalfOpen bool) (*endpoint, func(), bool) {
+func (tp *trackPool) pickAcquire(excludeIPs []string, sprint, allowHalfOpen bool) (*endpoint, func(), bool) {
 	eps := tp.allEndpoints()
 	if len(eps) == 0 {
 		return nil, nil, false
@@ -482,7 +510,14 @@ func (tp *trackPool) pickAcquire(excludeIP string, sprint, allowHalfOpen bool) (
 	var healthy []epSnapshot
 	var halfOpen []*endpoint
 	for _, ep := range eps {
-		if ep.ip == excludeIP {
+		excl := false
+		for _, x := range excludeIPs {
+			if ep.ip == x {
+				excl = true
+				break
+			}
+		}
+		if excl {
 			continue
 		}
 		switch s := ep.snapshot(now); s.state {
@@ -498,10 +533,22 @@ func (tp *trackPool) pickAcquire(excludeIP string, sprint, allowHalfOpen bool) (
 		}
 	}
 	if len(healthy) > 0 {
-		top := min(3, len(healthy))
+		top := min(10, len(healthy))
 		if sprint {
+			// Frontline isolation: if we have >=4 proven-fast TCP IPs (ok>=1, body>=1.8 MiB/s), keep frontline strictly on them.
+			if tp.kind == TrackTCPv4 {
+				var frontline []epSnapshot
+				for _, h := range healthy {
+					if h.okCnt >= 1 && h.bodyMBps >= 1.8 {
+						frontline = append(frontline, h)
+					}
+				}
+				if len(frontline) >= 2 {
+					healthy = frontline
+				}
+			}
 			sort.Slice(healthy, func(i, j int) bool { return healthy[i].sprintKey > healthy[j].sprintKey })
-			top = min(4, len(healthy))
+			top = min(6, len(healthy))
 		} else {
 			sort.Slice(healthy, func(i, j int) bool { return healthy[i].freightKey > healthy[j].freightKey })
 		}
@@ -530,6 +577,7 @@ type cachedMeta struct {
 	Size                     int64
 	Name, ETag, LastModified string
 	IsDir                    bool
+	FreshUntil, RefreshAfter time.Time
 	ExpiresAt                time.Time
 }
 
@@ -687,6 +735,7 @@ type Booster struct {
 	ioBufPool              sync.Pool
 	directBufPool          sync.Pool
 	activeDLs              atomic.Int64
+	spoolChecked           atomic.Bool
 	dlSeq                  atomic.Uint64
 	metricsMu              sync.Mutex
 	recentMetrics          []DownloadMetrics
@@ -740,7 +789,7 @@ func newBooster(cfg Config) *Booster {
 	}
 	b := &Booster{
 		cfg:       cfg,
-		apiClient: &http.Client{Timeout: 15 * time.Second},
+		apiClient: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{MaxIdleConns: 32, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second}},
 		udp4Bus:   &sharedUDPBus{proto: "udp4", bind: &net.UDPAddr{IP: net.IPv4zero}},
 		udp6Bus:   &sharedUDPBus{proto: "udp6", bind: &net.UDPAddr{IP: net.IPv6zero}},
 		tracks: map[TrackKind]*trackPool{
@@ -754,7 +803,7 @@ func newBooster(cfg Config) *Booster {
 		metaCache:   newSFCache(func(m cachedMeta) time.Time { return m.ExpiresAt }),
 		linkCache:   newSFCache(func(l cachedLink) time.Time { return l.ExpiresAt }),
 		ioBufPool:     sync.Pool{New: func() any { return alignedBuf(64 * 1024) }},
-		directBufPool: sync.Pool{New: func() any { return alignedBuf(512 * 1024) }},
+		directBufPool: sync.Pool{New: func() any { return alignedBuf(128 * 1024) }},
 	}
 	b.reloadAllTracks(true)
 	go func() {
@@ -785,7 +834,7 @@ func (b *Booster) keepWarmLoop() {
 			for _, spec := range []struct {
 				k        TrackKind
 				lim, par int
-			}{{TrackH3v6, 10, 1}, {TrackH3v4, 10, 1}, {TrackTCPv4, 14, max(1, b.cfg.TCPWarmConns)}} {
+			}{{TrackH3v6, 12, 1}, {TrackH3v4, 12, 1}, {TrackTCPv4, 15, max(1, b.cfg.TCPWarmConns)}} {
 				var snaps []epSnapshot
 				for _, ep := range b.tracks[spec.k].allEndpoints() {
 					if s := ep.snapshot(now); s.state != StateQuarantined {
@@ -883,7 +932,7 @@ func (b *Booster) reloadAllTracks(initial bool) {
 	}
 }
 
-func (b *Booster) pickAcquireOnTrack(preferred TrackKind, excludeIP string, sprint bool) (*endpoint, func(), bool) {
+func (b *Booster) pickAcquireOnTrack(preferred TrackKind, excludeIPs []string, sprint bool) (*endpoint, func(), bool) {
 	order := []TrackKind{preferred, TrackH3v6, TrackH3v4, TrackTCPv4}
 	for _, allowHO := range []bool{false, true} {
 		seen := make(map[TrackKind]bool, 3)
@@ -893,7 +942,7 @@ func (b *Booster) pickAcquireOnTrack(preferred TrackKind, excludeIP string, spri
 			}
 			seen[k] = true
 			if tp := b.tracks[k]; tp != nil {
-				if ep, rel, ho := tp.pickAcquire(excludeIP, sprint, allowHO); ep != nil {
+				if ep, rel, ho := tp.pickAcquire(excludeIPs, sprint, allowHO); ep != nil {
 					return ep, rel, ho
 				}
 			}
@@ -922,7 +971,22 @@ func (b *Booster) callOpenList(ctx context.Context, ep string, bodyObj, out any)
 }
 
 func (b *Booster) getMeta(ctx context.Context, reqPath string) (cachedMeta, error) {
-	return b.metaCache.do(ctx, reqPath, false, nil, func() (cachedMeta, error) {
+	return b.getMetaOpt(ctx, reqPath, false)
+}
+
+func (b *Booster) getMetaOpt(ctx context.Context, reqPath string, forceRefresh bool) (cachedMeta, error) {
+	onHit := func(cm *cachedMeta) {
+		now := time.Now()
+		if now.After(cm.FreshUntil) && now.After(cm.RefreshAfter) {
+			cm.RefreshAfter = now.Add(30 * time.Second)
+			go func(p string) {
+				rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_, _ = b.getMetaOpt(rctx, p, true)
+			}(reqPath)
+		}
+	}
+	return b.metaCache.do(ctx, reqPath, forceRefresh, onHit, func() (cachedMeta, error) {
 		var gResp getResp
 		if err := b.callOpenList(context.Background(), "/api/fs/get", map[string]any{"path": reqPath}, &gResp); err != nil || gResp.CodeAlt != 200 {
 			return cachedMeta{}, fmt.Errorf("openlist get failed: %v (%s)", err, gResp.Message)
@@ -940,9 +1004,10 @@ func (b *Booster) getMeta(ctx context.Context, reqPath string) (cachedMeta, erro
 		if tm, err := time.Parse(time.RFC3339Nano, gResp.Data.Modified); err == nil {
 			lastMod = tm.UTC().Format(http.TimeFormat)
 		}
+		now := time.Now()
 		return cachedMeta{
 			Size: gResp.Data.Size, Name: gResp.Data.Name, IsDir: gResp.Data.IsDir,
-			ETag: etag, LastModified: lastMod, ExpiresAt: time.Now().Add(5 * time.Minute),
+			ETag: etag, LastModified: lastMod, FreshUntil: now.Add(5 * time.Minute), ExpiresAt: now.Add(60 * time.Minute),
 		}, nil
 	})
 }
@@ -950,8 +1015,8 @@ func (b *Booster) getMeta(ctx context.Context, reqPath string) (cachedMeta, erro
 func (b *Booster) getLink(ctx context.Context, reqPath string, forceRefresh bool) (cachedLink, error) {
 	onHit := func(cl *cachedLink) {
 		now := time.Now()
-		if time.Until(cl.ExpiresAt) < 15*time.Minute && now.After(cl.RefreshAfter) {
-			cl.RefreshAfter = now.Add(60 * time.Second)
+		if time.Until(cl.ExpiresAt) < 20*time.Minute && now.After(cl.RefreshAfter) {
+			cl.RefreshAfter = now.Add(30 * time.Second)
 			go func(p string) {
 				rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
@@ -1241,12 +1306,15 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Range Not Satisfiable", http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-	probeSpool, serr := newChunkSpool(b.cfg.SpoolDir)
-	if serr != nil {
-		http.Error(w, "spool unavailable", http.StatusInternalServerError)
-		return
+	if !b.spoolChecked.Load() {
+		probeSpool, serr := newChunkSpool(b.cfg.SpoolDir)
+		if serr != nil {
+			http.Error(w, "spool unavailable", http.StatusInternalServerError)
+			return
+		}
+		_ = probeSpool.Close()
+		b.spoolChecked.Store(true)
 	}
-	_ = probeSpool.Close()
 
 	seq := b.dlSeq.Add(1)
 	dlID := fmt.Sprintf("dl-%d-%d", time.Now().UnixMilli(), seq)
@@ -1285,23 +1353,23 @@ func main() {
 	h3v4File := flag.String("h3v4-file", "/etc/gdrive-boost/direct-h3-v4.txt", "direct Google IPv4 HTTP/3 GFE pool")
 	h3v6File := flag.String("h3v6-file", "/etc/gdrive-boost/direct-h3-v6.txt", "direct Google IPv6 HTTP/3 GFE pool")
 	spoolDir := flag.String("spool-dir", "/var/cache/gdrive-boost", "fallback spool directory")
-	maxSlots := flag.Int("max-slots", 96, "global active upstream request slot cap")
-	specSlots := flag.Int("spec-slots", 12, "global speculative/rescue slot cap")
-	tcpWorkers := flag.Int("tcp-workers", 72, "per-download TCPv4 freight workers")
+	maxSlots := flag.Int("max-slots", 176, "global active upstream request slot cap")
+	specSlots := flag.Int("spec-slots", 32, "global speculative/rescue slot cap")
+	tcpWorkers := flag.Int("tcp-workers", 144, "per-download TCPv4 freight workers")
 	h3v4Workers := flag.Int("h3v4-workers", 12, "per-download H3v4 sprinter workers")
 	h3v6Workers := flag.Int("h3v6-workers", 12, "per-download H3v6 sprinter workers")
-	windowMB := flag.Int64("window-mb", 576, "logical dispatch lookahead window in MiB")
+	windowMB := flag.Int64("window-mb", 896, "logical dispatch lookahead window in MiB")
 	residentMB := flag.Int64("resident-mb", 112, "per-download Tier-1 memfd residency cap in MiB")
 	globalResMB := flag.Int64("global-resident-mb", 160, "process-wide Tier-1 memfd residency cap in MiB")
-	prefixMB := flag.Int64("prefix-mb", 24, "H3 sprinter prefix in MiB before TCPv4 cruise starts")
+	prefixMB := flag.Int64("prefix-mb", 2, "H3 sprinter prefix in MiB before TCPv4 cruise starts")
 	cruiseMB := flag.Int64("cruise-mb", 4, "logical cruise chunk size in MiB")
-	raceHead := flag.Int("race-head", 2, "initial 256KiB head chunks to cross-track race")
+	raceHead := flag.Int("race-head", 5, "initial 256KiB head chunks to cross-track race")
 	h3Lanes := flag.Int("h3-lanes", 1, "HTTP/3 client lanes per H3 IP on shared UDP transport")
-	tcpWarmConns := flag.Int("tcp-warm-conns", 4, "warm TCP+TLS connections per top TCP IP")
+	tcpWarmConns := flag.Int("tcp-warm-conns", 10, "warm TCP+TLS connections per top TCP IP")
 	rcvBufMB := flag.Int("rcvbuf-mb", 0, "deprecated: TCP SO_RCVBUF in MiB (overrides -rcvbuf-kb when >0)")
-	rcvBufKB := flag.Int("rcvbuf-kb", 2048, "TCP SO_RCVBUF in KiB (0 = kernel autotuning)")
+	rcvBufKB := flag.Int("rcvbuf-kb", 1024, "TCP SO_RCVBUF in KiB (0 = kernel autotuning)")
 	freeOSMem := flag.Bool("free-os-mem", true, "return idle heap pages to OS when downloads finish")
-	tcpCoalesce := flag.Bool("tcp-coalesce", true, "enable TCPv4 cruise range coalescing")
+	tcpCoalesce := flag.Bool("tcp-coalesce", false, "enable TCPv4 cruise range coalescing")
 	tcpCoalesceMax := flag.Int("tcp-coalesce-max", 3, "max consecutive cruise chunks coalesced per TCPv4 request")
 	h3CruiseCap := flag.Int("h3-cruise-cap", 0, "max H3 adaptive cruise slots when TCPv4 is healthy (0 = TCPv4-only cruise)")
 	legacyChunkMB := flag.Int64("chunk-mb", 0, "deprecated alias for -cruise-mb")
@@ -1326,7 +1394,7 @@ func main() {
 		MaxSlots: max(4, *maxSlots), SpecSlots: max(1, *specSlots),
 		TCPWorkers: *tcpWorkers, H3v4Workers: *h3v4Workers, H3v6Workers: *h3v6Workers,
 		WindowBytes: max(int64(32), *windowMB) * 1048576, ResidentBytes: max(int64(24), *residentMB) * 1048576,
-		GlobalResCap: max(int64(32), *globalResMB) * 1048576, PrefixBytes: max(int64(4), *prefixMB) * 1048576,
+		GlobalResCap: max(int64(32), *globalResMB) * 1048576, PrefixBytes: max(int64(2), *prefixMB) * 1048576,
 		CruiseBytes: max(int64(1), *cruiseMB) * 1048576, RaceHead: *raceHead, H3Lanes: max(1, *h3Lanes),
 		TCPWarmConns: max(1, *tcpWarmConns), RcvBufBytes: rcvBytes, FreeOSMem: *freeOSMem,
 		TCPCoalesceMax: coalMax, H3CruiseCap: max(0, *h3CruiseCap),

@@ -351,7 +351,7 @@ func TestZombieSlowDripAndCrossTrackFallback(t *testing.T) {
 	b.tracks[TrackH3v6].eps = []*endpoint{epH3}
 	b.tracks[TrackH3v6].refreshHealthyCount()
 
-	picked, rel, _ := b.pickAcquireOnTrack(TrackTCPv4, "34.81.145.41", false)
+	picked, rel, _ := b.pickAcquireOnTrack(TrackTCPv4, []string{"34.81.145.41"}, false)
 	if picked == nil || picked.track != TrackH3v6 {
 		t.Fatalf("expected fallback to healthy H3v6, got %+v", picked)
 	}
@@ -371,7 +371,7 @@ func TestZombieSlowDripAndCrossTrackFallback(t *testing.T) {
 	ds.unassignedCount = 0
 
 	plan, ok := ds.pickRescueOnly(TrackH3v6)
-	if !ok || !plan.isSpec || plan.specStart != 100*1048576+already || plan.excludeIP != "34.81.145.41" {
+	if !ok || !plan.isSpec || plan.specStart != 100*1048576+already || len(plan.excludeIPs) == 0 || plan.excludeIPs[0] != "34.81.145.41" {
 		t.Fatalf("unexpected rescue plan: ok=%v plan=%+v", ok, plan)
 	}
 }
@@ -484,5 +484,178 @@ func TestFairMultiSessionResidentQuota(t *testing.T) {
 	b.activeDLs.Store(2)
 	if got := ds.perSessionResCap(); got != 104*1048576 {
 		t.Fatalf("2 DL fair cap=%d, want 104MiB", got)
+	}
+}
+
+func TestSplitSuffixWorkStealingAndStitch(t *testing.T) {
+	const chunkSize = 4 * 1048576
+	const splitAt = 2 * 1048576
+	payload := make([]byte, chunkSize)
+	for i := range payload {
+		payload[i] = byte((i*37 + 13) & 0xff)
+	}
+	wantSum := sha256.Sum256(payload)
+
+	b := makeTestBooster(t, Config{WindowBytes: 16 * 1048576})
+	tasks := []chunkTask{{idx: 0, start: 0, end: chunkSize - 1, relStart: 0, zone: zoneCruise}}
+	ds, cancel := makeTestSession(b, 0, chunkSize, tasks, 0)
+	defer cancel()
+
+	f, rel, _, done, err := ds.acquireSlotSpool(ds.dlCtx, 0, nil)
+	if err != nil || done || f == nil {
+		t.Fatalf("acquireSlotSpool failed: done=%v err=%v", done, err)
+	}
+
+	// Arm disjoint split-suffix at 2 MiB
+	ds.slots[0].commitMu.Lock()
+	ds.slots[0].tailStart = splitAt
+	ds.slots[0].commitMu.Unlock()
+
+	// Concurrently write front [0..2M) and back [2M..4M) in 64 KiB blocks
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for pos := 0; pos < splitAt; pos += 65536 {
+			if _, _, cerr := ds.commitBytes(0, int64(pos), payload[pos:pos+65536], f); cerr != nil {
+				t.Errorf("front commit error: %v", cerr)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for pos := splitAt; pos < chunkSize; pos += 65536 {
+			if _, _, cerr := ds.commitBytes(0, int64(pos), payload[pos:pos+65536], f); cerr != nil {
+				t.Errorf("tail commit error: %v", cerr)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	if !ds.isSlotReady(0) {
+		t.Fatalf("expected stitched slot to be ready, avail=%d", ds.slots[0].avail.Load())
+	}
+	if ds.uniqueCommitted.Load() != chunkSize {
+		t.Fatalf("uniqueCommitted=%d, want %d", ds.uniqueCommitted.Load(), chunkSize)
+	}
+	if ds.discardedDupBytes.Load() != 0 {
+		t.Fatalf("expected 0 duplicate bytes on disjoint split, got %d", ds.discardedDupBytes.Load())
+	}
+	buf := make([]byte, chunkSize)
+	if _, err := ds.slots[0].spool.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	if sha256.Sum256(buf) != wantSum {
+		t.Fatalf("stitched chunk SHA-256 mismatch")
+	}
+	rel()
+	ds.dropSlotRef(0, true)
+	if ds.resUsed.Load() != 0 {
+		t.Fatalf("resident quota leaked: %d", ds.resUsed.Load())
+	}
+}
+
+func TestMetaCacheStaleWhileRevalidate(t *testing.T) {
+	var calls atomic.Int32
+	fakeOL := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c := calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 200,
+			"data": map[string]any{"name": fmt.Sprintf("f-%d.bin", c), "size": int64(1024 * c)},
+		})
+	}))
+	defer fakeOL.Close()
+
+	b := makeTestBooster(t, Config{OpenListAPI: fakeOL.URL})
+	b.apiClient = fakeOL.Client()
+
+	m1, err := b.getMeta(context.Background(), "/a.bin")
+	if err != nil || m1.Size != 1024 {
+		t.Fatalf("initial getMeta failed: %+v %v", m1, err)
+	}
+	// Expire FreshUntil while keeping ExpiresAt valid -> should serve stale immediately and refresh async
+	b.metaCache.mu.Lock()
+	ent := b.metaCache.entries["/a.bin"]
+	ent.FreshUntil = time.Now().Add(-time.Second)
+	b.metaCache.entries["/a.bin"] = ent
+	b.metaCache.mu.Unlock()
+
+	m2, err := b.getMeta(context.Background(), "/a.bin")
+	if err != nil || m2.Size != 1024 {
+		t.Fatalf("stale hit should return cached value immediately, got %+v %v", m2, err)
+	}
+	// Wait briefly for async background refresh
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && calls.Load() < 2 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected async SWR background refresh, calls=%d", calls.Load())
+	}
+	m3, err := b.getMeta(context.Background(), "/a.bin")
+	if err != nil || m3.Size != 2048 {
+		t.Fatalf("expected refreshed meta size 2048, got %+v %v", m3, err)
+	}
+}
+
+func TestFrontlineIsolationAndMultiIPExclude(t *testing.T) {
+	b := makeTestBooster(t, Config{})
+	fastIPs := []string{"34.92.203.29", "34.92.38.158", "34.150.39.53", "34.150.9.172"}
+	for _, ip := range fastIPs {
+		ep := newEndpoint(ip, TrackTCPv4, 0, 1)
+		ep.state, ep.totalOK, ep.ewmaBodyMBps, ep.ewmaEffMBps = StateHealthy, 5, 6.0, 3.0
+		b.tracks[TrackTCPv4].eps = append(b.tracks[TrackTCPv4].eps, ep)
+	}
+	slowEP := newEndpoint("35.241.91.240", TrackTCPv4, 0, 1)
+	slowEP.state, slowEP.totalOK, slowEP.ewmaBodyMBps, slowEP.ewmaEffMBps = StateHealthy, 2, 0.3, 0.2
+	b.tracks[TrackTCPv4].eps = append(b.tracks[TrackTCPv4].eps, slowEP)
+	b.tracks[TrackTCPv4].refreshHealthyCount()
+
+	// Frontline sprint must never pick the slow 0.3 MiB/s IP when >=4 proven-fast IPs exist
+	for range 20 {
+		ep, rel, _ := b.tracks[TrackTCPv4].pickAcquire([]string{"34.92.203.29", "34.92.38.158"}, true, false)
+		if ep == nil {
+			t.Fatal("expected fast endpoint")
+		}
+		if ep.ip == "35.241.91.240" || ep.ip == "34.92.203.29" || ep.ip == "34.92.38.158" {
+			t.Fatalf("frontline picked excluded or slow IP: %s", ep.ip)
+		}
+		rel()
+	}
+}
+
+func TestHeadBackstopDoesNotLockOutPrefix(t *testing.T) {
+	const totalSz = 64 * 1048576
+	tasks, prefixStartIdx := buildChunkTasks(0, totalSz-1, 2*1048576, 4*1048576)
+	b := makeTestBooster(t, Config{WindowBytes: 128 * 1048576, PrefixBytes: 2 * 1048576, CruiseBytes: 4 * 1048576, RaceHead: 5})
+	for _, k := range []TrackKind{TrackH3v6, TrackH3v4} {
+		ep := newEndpoint("142.251.2.100", k, 0, 1)
+		ep.state = StateHealthy
+		b.tracks[k].eps = []*endpoint{ep}
+		b.tracks[k].refreshHealthyCount()
+	}
+	for i := range 4 {
+		ep := newEndpoint(fmt.Sprintf("34.92.203.%d", 10+i), TrackTCPv4, 0, 1)
+		ep.state = StateHealthy
+		b.tracks[TrackTCPv4].eps = append(b.tracks[TrackTCPv4].eps, ep)
+	}
+	b.tracks[TrackTCPv4].refreshHealthyCount()
+
+	ds, cancel := makeTestSession(b, 0, totalSz, tasks, prefixStartIdx)
+	defer cancel()
+
+	// Trigger TCPv4 head-backstop BEFORE H3 workers call pickTask
+	plan, ok := ds.pickRescueOnly(TrackH3v6)
+	if !ok || plan.track != TrackTCPv4 || plan.ci != 0 || plan.endCi != prefixStartIdx-1 {
+		t.Fatalf("expected TCPv4 head-backstop covering 0..%d, got ok=%v plan=%+v", prefixStartIdx-1, ok, plan)
+	}
+	// H3 workers MUST still be able to claim every prefix slot [0 .. prefixStartIdx-1]!
+	for wantIdx := range prefixStartIdx {
+		p, ok := ds.pickTask(TrackH3v6)
+		if !ok || p.waitCh != nil || p.ci != wantIdx {
+			t.Fatalf("H3 worker locked out of prefix slot %d: ok=%v plan=%+v", wantIdx, ok, p)
+		}
 	}
 }

@@ -7,7 +7,7 @@ Usage:
   python3 scripts/gdrive-patrol.py --scan-v4 -o /etc/gdrive-boost/direct-h3-v4.txt
   python3 scripts/gdrive-patrol.py --scan-v6 -o /etc/gdrive-boost/direct-h3-v6.txt
 """
-import argparse, concurrent.futures as cf, os, random, socket, ssl, subprocess, sys, time
+import argparse, concurrent.futures as cf, json, os, random, socket, ssl, subprocess, sys, time, urllib.request
 
 REGION_SUBNETS = {
     "HK": ["34.92.38", "34.92.120", "34.92.203", "34.96.162", "34.96.225", "34.150.9", "34.150.39", "34.150.88", "35.220.194", "35.241.74", "35.241.91"],
@@ -145,8 +145,27 @@ def run_scan_h3(v6: bool, output: str, workers: int, max_ms: float) -> int:
     return 0
 
 
-def run_patrol() -> int:
+def fetch_live_tcp_scores(stats_url: str):
+    if not stats_url:
+        return {}
+    try:
+        with urllib.request.urlopen(stats_url, timeout=2.0) as r:
+            data = json.loads(r.read().decode())
+        scores = {}
+        for row in data.get("tcp4", []):
+            ip = row.get("ip", "")
+            ok = row.get("ok_chunks", 0)
+            body = float(row.get("ewma_body_mib_s", 0.0))
+            if ip and ok >= 2:
+                scores[ip] = body
+        return scores
+    except Exception:
+        return {}
+
+
+def run_patrol(stats_url: str = "") -> int:
     t0, rng, seen, tasks = time.monotonic(), random.Random(), set(), []
+    live_scores = fetch_live_tcp_scores(stats_url)
     for reg, seeds in SEED_IPS.items():
         for ip in seeds:
             if ip not in seen:
@@ -164,12 +183,20 @@ def run_patrol() -> int:
     with cf.ThreadPoolExecutor(max_workers=64) as ex:
         for res in ex.map(lambda x: probe_tcp_gfe(x[0], x[1]), tasks):
             if res is not None:
-                by_region[res[1]].append((res[2], res[0]))
+                ip, reg, ms = res
+                # Closed-loop feedback: penalize IPs proven slow (<1.2 MiB/s) in live /stats, bonus proven fast (>=3.0 MiB/s)
+                rank_ms = ms
+                if ip in live_scores:
+                    if live_scores[ip] < 1.2:
+                        rank_ms += 1000.0
+                    elif live_scores[ip] >= 3.0:
+                        rank_ms *= 0.65
+                by_region[reg].append((rank_ms, ms, ip))
 
     selected, summary = [], []
     for reg, quota in QUOTAS.items():
         picked = sorted(by_region[reg])[:quota]
-        selected.extend((reg, ip, ms) for ms, ip in picked)
+        selected.extend((reg, ip, ms) for _, ms, ip in picked)
         summary.append(f"{reg}={len(picked)}")
     if len(selected) < 8:
         print(f"[gdrive-patrol] only {len(selected)} healthy TCP GFE IPs (<8), preserving previous pool", file=sys.stderr)
@@ -191,10 +218,11 @@ def main() -> int:
     ap.add_argument("-o", "--output", default="", help="Output file for --scan-v4/--scan-v6")
     ap.add_argument("-w", "--workers", type=int, default=16, help="Concurrent H3 scan workers")
     ap.add_argument("--max-ms", type=float, default=1200.0, help="Max H3 latency threshold (ms)")
+    ap.add_argument("--stats-url", default="http://127.0.0.1:5249/stats", help="Optional live gdrive-boost /stats URL for closed-loop throughput ranking")
     args = ap.parse_args()
     if args.scan_v4 or args.scan_v6:
         return run_scan_h3(args.scan_v6, args.output, args.workers, args.max_ms)
-    return run_patrol()
+    return run_patrol(args.stats_url)
 
 
 if __name__ == "__main__":
