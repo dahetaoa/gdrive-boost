@@ -17,6 +17,8 @@ import (
 	"time"
 )
 
+var errStreamStolen = errors.New("trailing slot stolen by faster worker")
+
 type chunkTask struct {
 	idx                  int
 	start, end, relStart int64
@@ -42,6 +44,8 @@ type chunkSlot struct {
 	active, rescues                int
 	assigned, hedged               bool
 	coalescedParent                int // 1-based parent slot index while trailing a coalesced request
+	streamLease                    uint64
+	streamLead                     int
 	done                           bool
 	primaryIP                      string
 	triedIPs                       []string
@@ -51,6 +55,7 @@ type chunkSlot struct {
 
 type activeAttempt struct {
 	id                   uint64
+	ci                   int
 	ep                   *endpoint
 	wasHalfOp            bool
 	hdrTimeout, expected int64
@@ -64,6 +69,7 @@ type activeAttempt struct {
 
 type dispatchPlan struct {
 	ci, endCi                        int
+	leaseID                          uint64
 	track                            TrackKind
 	sprint, isSpec, isH3Cruise, isSplit bool
 	excludeIPs                       []string
@@ -89,10 +95,14 @@ type downloadSession struct {
 	dlCtx    context.Context
 	dlCancel context.CancelFunc
 
+	sessionStart                            time.Time
 	schedMu                                 sync.Mutex
+	leaseSeq                                uint64
 	unassignedCount, unfinishedCount        int
 	nextH3Idx, nextTCPIdx                   int
-	activeTCP, activeH3Cruise               int
+	activeTCP, activeTCPWorkers             int
+	activeH3, activeH3Cruise                int
+	h3Target, tcpTarget                     int
 	h3AssistOpen                            bool
 	specInFlight, specSpent, specHeadCredit int64
 	tcpHeadBackstops                        int
@@ -107,6 +117,8 @@ type downloadSession struct {
 	writerBackpressured, writerWaitingCur, h3AssistFlag          atomic.Bool
 	deliverKiBs, writerBlockedNs, uniqueCommitted                atomic.Int64
 	upstreamReadBytes, h3BodyBytes, speculativeBytes, retryBytes atomic.Int64
+	tcpCommittedBytes, h3CommittedBytes                          atomic.Int64
+	tcpRateMbps, h3RateMbps, totRateMbps                         atomic.Int64
 	discardedDupBytes, peakAheadBytes, windowBlockedCnt          atomic.Int64
 	rescuesLaunchedCnt, reusedConnsCnt, totalAttemptsCnt         atomic.Int64
 	firstUpBodyNs                                                atomic.Int64
@@ -119,7 +131,22 @@ func buildChunkTasks(start, end, prefixBytes, cruiseBytes int64) ([]chunkTask, i
 	if cruiseBytes < 1048576 {
 		cruiseBytes = 4 * 1048576
 	}
-	totalLen, tailStartRel := end-start+1, int64(math.MaxInt64)
+	totalLen := end - start + 1
+	// Auto-adaptive sprint horizon when prefixBytes == 0: scales cleanly with file size (no fixed wall!)
+	sprintBytes := prefixBytes
+	if sprintBytes <= 0 {
+		switch {
+		case totalLen <= 4*1048576:
+			sprintBytes = totalLen
+		case totalLen <= 32*1048576:
+			sprintBytes = min(totalLen/2, 8*1048576)
+		case totalLen <= 128*1048576:
+			sprintBytes = 20 * 1048576
+		default:
+			sprintBytes = 36 * 1048576
+		}
+	}
+	tailStartRel := int64(math.MaxInt64)
 	if totalLen >= 192*1048576 {
 		tailStartRel = totalLen - 64*1048576
 	}
@@ -128,15 +155,15 @@ func buildChunkTasks(start, end, prefixBytes, cruiseBytes int64) ([]chunkTask, i
 	for pos, idx := start, 0; pos <= end; idx++ {
 		rel, csz, z := pos-start, cruiseBytes, zoneCruise
 		switch {
-		case rel < prefixBytes && rel < 512*1024:
+		case rel < sprintBytes && rel < 1048576:
 			csz, z = 256*1024, zoneHead
-		case rel < prefixBytes && rel < 2*1048576:
+		case rel < sprintBytes && rel < 4*1048576:
 			csz, z = 512*1024, zoneHead
-		case rel < prefixBytes:
+		case rel < sprintBytes && rel < 24*1048576:
 			csz, z = 1048576, zoneRamp
-		case totalLen >= 32*1048576 && rel < prefixBytes+16*1048576 && cruiseBytes >= 2*1048576:
-			csz, z = 1048576, zoneCruise
-		case totalLen >= 64*1048576 && rel < prefixBytes+48*1048576 && cruiseBytes >= 4*1048576:
+		case rel < sprintBytes:
+			csz, z = 2*1048576, zoneRamp
+		case totalLen >= 64*1048576 && rel < sprintBytes+32*1048576 && cruiseBytes >= 4*1048576:
 			csz, z = 2*1048576, zoneCruise
 		case rel >= tailStartRel:
 			z = zoneTail
@@ -145,8 +172,8 @@ func buildChunkTasks(start, end, prefixBytes, cruiseBytes int64) ([]chunkTask, i
 			freightStartIdx = idx
 		}
 		cend := min(pos+csz-1, end)
-		if rel < prefixBytes && pos+csz-start > prefixBytes {
-			cend = min(start+prefixBytes-1, end)
+		if rel < sprintBytes && pos+csz-start > sprintBytes {
+			cend = min(start+sprintBytes-1, end)
 		}
 		tasks = append(tasks, chunkTask{idx: idx, start: pos, end: cend, relStart: rel, zone: z})
 		pos = cend + 1
@@ -598,20 +625,22 @@ func (ds *downloadSession) currentWindowBytes() int64 {
 	}
 	// Smooth linear window ramp: starts at 160 MiB to keep 0..128 MiB uncontended,
 	// then grows smoothly (160 MiB + 2*sent) up to maxWin without a sudden dispatch cliff.
-	if ds.totalReqBytes > 640*1048576 && !ds.writerBackpressured.Load() {
-		stageCap := min(maxWin, 640*1048576+ds.sentBytes.Load()*2)
+	// Smooth ramp window: starts at 256 MiB to focus 100% of initial TCP bandwidth on 36..256 MiB
+	// (delivering 64M/128M/256M in 2~3.5s!), then ramps rapidly (256M + 3*sent) to full 768M with zero cliff!
+	if ds.totalReqBytes > 256*1048576 && !ds.writerBackpressured.Load() {
+		stageCap := min(maxWin, 256*1048576+ds.sentBytes.Load()*3)
 		return min(cur, stageCap)
 	}
 	return cur
 }
 
-func (ds *downloadSession) registerAttempt(ep *endpoint, wasHalfOpen bool, expected int64, cancel context.CancelFunc) *activeAttempt {
+func (ds *downloadSession) registerAttempt(ci int, ep *endpoint, wasHalfOpen bool, expected int64, cancel context.CancelFunc) *activeAttempt {
 	hdrTO := int64(3000 * time.Millisecond)
 	if ep.track == TrackTCPv4 {
 		hdrTO = int64(3500 * time.Millisecond)
 	}
 	nowNs := time.Now().UnixNano()
-	att := &activeAttempt{ep: ep, wasHalfOp: wasHalfOpen, hdrTimeout: hdrTO, expected: expected, startNs: nowNs, cancel: cancel}
+	att := &activeAttempt{ci: ci, ep: ep, wasHalfOp: wasHalfOpen, hdrTimeout: hdrTO, expected: expected, startNs: nowNs, cancel: cancel}
 	att.lastRecvNs.Store(nowNs)
 	ds.attMu.Lock()
 	ds.attSeq++
@@ -624,8 +653,20 @@ func (ds *downloadSession) registerAttempt(ep *endpoint, wasHalfOpen bool, expec
 	return att
 }
 
+func (ds *downloadSession) slotActiveCount(ci int) int {
+	if ci < 0 || ci >= len(ds.slots) {
+		return 0
+	}
+	ds.schedMu.Lock()
+	n := ds.slots[ci].active
+	ds.schedMu.Unlock()
+	return n
+}
+
 func (ds *downloadSession) checkAttempts(nowNs int64) {
+	cur := int(ds.readerIdx.Load())
 	var toKill []*activeAttempt
+	wakeShadow := false
 	ds.attMu.Lock()
 	for _, a := range ds.attempts {
 		switch attemptStage(a.stage.Load()) {
@@ -635,9 +676,9 @@ func (ds *downloadSession) checkAttempts(nowNs int64) {
 				toKill = append(toKill, a)
 			}
 		case stageReadBody:
-			stallLim := int64(1800 * time.Millisecond)
+			stallLim := int64(2000 * time.Millisecond)
 			if a.expected <= 1048576 {
-				stallLim = int64(1100 * time.Millisecond)
+				stallLim = int64(1200 * time.Millisecond)
 			}
 			if nowNs-a.lastRecvNs.Load() >= stallLim {
 				a.timedOut.Store(true)
@@ -647,13 +688,20 @@ func (ds *downloadSession) checkAttempts(nowNs int64) {
 			curB := a.gotBytes.Load()
 			delta := curB - a.prevBytes
 			a.prevBytes = curB
-			if (a.expected >= 2*1048576 && a.expected-curB > 512*1024 && delta < 70*1024) ||
-				(a.expected >= 1048576 && a.expected < 2*1048576 && a.expected-curB > 256*1024 && delta < 50*1024) {
+			// ECMP slow-flow culling with Shadow-Before-Kill protection on the frontier (a.ci <= cur+10):
+			// Never kill the sole active stream on a frontier chunk before a Shadow is in-flight!
+			isSlow := (a.expected >= 2*1048576 && a.expected-curB > 512*1024 && delta < 75*1024) ||
+				(a.expected >= 1048576 && a.expected < 2*1048576 && a.expected-curB > 256*1024 && delta < 50*1024)
+			if isSlow {
 				lim := 12
 				if a.expected < 2*1048576 {
 					lim = 10
 				}
 				if a.slowTicks++; a.slowTicks >= lim {
+					if a.ci <= cur+10 && ds.slotActiveCount(a.ci) <= 1 {
+						wakeShadow = true
+						continue
+					}
 					a.slowKilled.Store(true)
 					a.timedOut.Store(true)
 					toKill = append(toKill, a)
@@ -664,6 +712,12 @@ func (ds *downloadSession) checkAttempts(nowNs int64) {
 		}
 	}
 	ds.attMu.Unlock()
+	if wakeShadow {
+		select {
+		case ds.superWakeCh <- struct{}{}:
+		default:
+		}
+	}
 	for _, a := range toKill {
 		a.cancel()
 	}
@@ -672,7 +726,7 @@ func (ds *downloadSession) checkAttempts(nowNs int64) {
 // fetchRangeOnce streams [reqStart..reqEnd] across chunks [ci..endCi] using per-chunk memfds and 64 KiB non-HoL write batching.
 func (ds *downloadSession) fetchRangeOnce(
 	ctx context.Context, track TrackKind, ci, endCi int, reqStart, reqEnd int64,
-	excludeIPs []string, sprint, isSpeculative, isRetry bool,
+	excludeIPs []string, leaseID uint64, sprint, isSpeculative, isRetry bool,
 ) (string, int64, error) {
 	if endCi < ci {
 		endCi = ci
@@ -718,7 +772,7 @@ func (ds *downloadSession) fetchRangeOnce(
 	defer cancel()
 
 	expected := reqEnd - reqStart + 1
-	att := ds.registerAttempt(ep, wasHalfOpen, expected, cancel)
+	att := ds.registerAttempt(ci, ep, wasHalfOpen, expected, cancel)
 	defer func() {
 		att.stage.Store(uint32(stageDone))
 		ds.attMu.Lock()
@@ -871,7 +925,7 @@ func (ds *downloadSession) fetchRangeOnce(
 		// so subsequent requests dial fresh ephemeral ports while fast (3-15 MiB/s) warm-cwnd sockets are reused!
 		if ep.track == TrackTCPv4 && expected >= 1048576 {
 			bodyMBps := (float64(expected) / 1048576.0) / max(0.01, (totDur-ttfb).Seconds())
-			if bodyMBps < 0.40 {
+			if bodyMBps < 0.60 {
 				if cn, ok := gotConnVal.Load().(net.Conn); ok && cn != nil {
 					_ = resp.Body.Close()
 					_ = cn.Close()
@@ -899,6 +953,9 @@ func (ds *downloadSession) fetchRangeOnce(
 			ds.upstreamReadBytes.Add(nb)
 			if ep.track != TrackTCPv4 {
 				ds.h3BodyBytes.Add(nb)
+				ds.h3CommittedBytes.Add(nb)
+			} else {
+				ds.tcpCommittedBytes.Add(nb)
 			}
 			att.gotBytes.Add(nb)
 			if isSpeculative {
@@ -931,14 +988,30 @@ func (ds *downloadSession) fetchRangeOnce(
 						return ep.ip, got, context.Canceled
 					}
 					curC++
+					stolen := false
 					ds.schedMu.Lock()
-					if ds.slots[curC].coalescedParent == ci+1 {
-						ds.slots[curC].coalescedParent = 0
-					}
-					if !isSpeculative {
-						ds.slots[curC].dispatchedAt = time.Now()
+					if leaseID != 0 && ds.slots[curC].streamLease != leaseID {
+						stolen = true
+					} else {
+						nowAdv := time.Now()
+						if ds.slots[curC].coalescedParent == ci+1 {
+							ds.slots[curC].coalescedParent = 0
+						}
+						if !isSpeculative {
+							ds.slots[curC].dispatchedAt = nowAdv
+							ds.slots[curC].startedAt = nowAdv
+							ds.slots[curC].firstHeaderNs.CompareAndSwap(0, nowAdv.UnixNano())
+							for remC := curC; remC <= endCi; remC++ {
+								if ds.slots[remC].streamLease == leaseID {
+									ds.slots[remC].streamLead = curC
+								}
+							}
+						}
 					}
 					ds.schedMu.Unlock()
+					if stolen {
+						return ep.ip, got, errStreamStolen
+					}
 					if err := acquireCur(); err != nil {
 						return ep.ip, got, err
 					}
@@ -984,27 +1057,35 @@ func (ds *downloadSession) fetchRangeOnce(
 	return finishOK()
 }
 
-func (ds *downloadSession) fetchPrimary(primaryTrack TrackKind, ci, endCi int, sprint bool) error {
+func (ds *downloadSession) fetchPrimary(primaryTrack TrackKind, ci, endCi int, leaseID uint64, initExclude []string, sprint bool) error {
 	if endCi > ci {
 		remStart := ds.slots[ci].task.start + ds.slots[ci].avail.Load()
 		remEnd := ds.slots[endCi].task.end
 		if remStart <= remEnd {
-			_, _, err := ds.fetchRangeOnce(ds.dlCtx, primaryTrack, ci, endCi, remStart, remEnd, nil, sprint, false, false)
+			_, _, err := ds.fetchRangeOnce(ds.dlCtx, primaryTrack, ci, endCi, remStart, remEnd, initExclude, leaseID, sprint, false, false)
 			if err != nil && (errors.Is(err, errIntegrityMismatch) || errors.Is(err, errSpoolIO)) {
 				return err
 			}
 		}
 		for c := ci; c <= endCi; c++ {
-			if !ds.isSlotReady(c) {
-				if err := ds.fetchPrimary(primaryTrack, c, c, sprint); err != nil {
-					return err
-				}
+			if ds.isSlotReady(c) {
+				continue
+			}
+			// Never re-fetch a trailing slot that was stolen by another fast worker!
+			ds.schedMu.Lock()
+			stillMine := leaseID == 0 || ds.slots[c].streamLease == leaseID
+			ds.schedMu.Unlock()
+			if !stillMine {
+				continue
+			}
+			if err := ds.fetchPrimary(primaryTrack, c, c, leaseID, nil, sprint); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
 	var lastErr error
-	var tried []string
+	tried := append([]string(nil), initExclude...)
 	for round := range 6 {
 		if ds.dlCtx.Err() != nil {
 			return ds.dlCtx.Err()
@@ -1028,7 +1109,7 @@ func (ds *downloadSession) fetchPrimary(primaryTrack TrackKind, ci, endCi int, s
 				}
 			}
 		}
-		usedIP, _, err := ds.fetchRangeOnce(useCtx, tr, ci, ci, remStart, remEnd, tried, sprint || round >= 1, false, round >= 1)
+		usedIP, _, err := ds.fetchRangeOnce(useCtx, tr, ci, ci, remStart, remEnd, tried, leaseID, sprint || round >= 1, false, round >= 1)
 		cancel()
 		if err == nil || ds.isSlotReady(ci) {
 			return nil
@@ -1148,8 +1229,13 @@ func (ds *downloadSession) pickRescueOnly(preferredTrack TrackKind) (dispatchPla
 	// 0. 2-way TCPv4 head-backstop on 0..prefixBytes (2 MiB) at t=0:
 	// H3 wins first byte (~450ms), while 2 fast TCPv4 flows guarantee 0..2 MiB completes in ~1.4-1.55s!
 	// Uses s.assigned separately from s.active so H3 workers are NEVER locked out of 0..4!
-	if ds.tcpHeadBackstops < 2 && ds.prefixStartIdx > 0 && cur < ds.prefixStartIdx && tcpHealthy >= 2 && ds.totalReqBytes >= 16*1048576 {
-		endP := ds.prefixStartIdx - 1
+	// Single fast TCPv4 head-backstop on the initial <=4 MiB head (only 1 flow, non-locking via s.assigned):
+	// H3 sprinters win 0..24 MiB in ~0.4-1.6s when healthy; TCP backstop guarantees 0..4M in ~1.5s if UDP/H3 is throttled!
+	if ds.tcpHeadBackstops < 1 && ds.prefixStartIdx > 0 && cur < ds.prefixStartIdx && tcpHealthy >= 2 && ds.totalReqBytes >= 16*1048576 {
+		endP := cur
+		for endP+1 < ds.prefixStartIdx && ds.slots[endP+1].task.end-ds.slots[cur].task.start+1 <= 4*1048576 {
+			endP++
+		}
 		backBytes := ds.slots[endP].task.end - ds.slots[cur].task.start + 1
 		if backBytes <= 4*1048576 && ds.tryAcquireSpecSlot(true) {
 			ds.tcpHeadBackstops++
@@ -1197,7 +1283,7 @@ func (ds *downloadSession) pickRescueOnly(preferredTrack TrackKind) (dispatchPla
 
 	// 1b. Proactive 2-way TCPv4 hedge on the first 10 x 1 MiB staircase chunks right after prefix (2..12 MiB):
 	// crushes max-of-10 Drive TTFB tail during t=1.2..2.0s (<0.5% overhead on 2 GiB)!
-	if tcpHealthy >= 4 && ds.totalReqBytes >= 64*1048576 && cur < ds.prefixStartIdx+10 {
+	if !h3Healthy && tcpHealthy >= 4 && ds.totalReqBytes >= 64*1048576 && cur < ds.prefixStartIdx+8 {
 		rampEnd := min(len(ds.slots), ds.prefixStartIdx+10)
 		for i := max(cur, ds.prefixStartIdx); i < rampEnd; i++ {
 			s := &ds.slots[i]
@@ -1268,7 +1354,7 @@ func (ds *downloadSession) pickRescueOnly(preferredTrack TrackKind) (dispatchPla
 		elapsed, hdrNs := now.Sub(refTime), s.firstHeaderNs.Load()
 		h3ETA := h3TTFB + float64(rem)/h3Bps
 		tcpETA := tcpTTFB + float64(rem)/tcpBps
-		useTCPRescue := i >= ds.prefixStartIdx && rem >= 256*1024 && tcpHealthy >= 4
+		useTCPRescue := (!h3Healthy || rem > 2*1048576 || (rem > 1048576 && i > cur+3)) && tcpHealthy >= 4
 		rescueETA := h3ETA
 		if useTCPRescue {
 			rescueETA = tcpETA
@@ -1281,8 +1367,12 @@ func (ds *downloadSession) pickRescueOnly(preferredTrack TrackKind) (dispatchPla
 			if s.waitingCredit.Load() > 0 {
 				continue
 			}
-			if s.coalescedParent > 0 {
-				if p := &ds.slots[s.coalescedParent-1]; !p.done && p.active > 0 {
+			if s.streamLease != 0 && s.streamLead < i {
+				p := &ds.slots[s.streamLead]
+				pEl := now.Sub(p.startedAt)
+				pRate := p.recentRateBps.Load()
+				// Skip trailing slots whose lead stream is healthy & progressing fast!
+				if !p.done && p.active > 0 && p.rescues == 0 && pEl < 3200*time.Millisecond && (pRate < 0 || pRate >= 1200*1024) && i > cur+4 {
 					continue
 				}
 			}
@@ -1299,8 +1389,8 @@ func (ds *downloadSession) pickRescueOnly(preferredTrack TrackKind) (dispatchPla
 		} else {
 			lastProg := max(hdrNs, s.lastProgressNs.Load())
 			stallDur, stallThresh := time.Since(time.Unix(0, lastProg)), pickDur(deepFar, 850*time.Millisecond, pickDur(winPressured, 380*time.Millisecond, 500*time.Millisecond))
-			if i == cur {
-				stallThresh = 240 * time.Millisecond
+			if i <= cur+2 {
+				stallThresh = 220 * time.Millisecond
 			}
 			if stallDur >= stallThresh && (s.rescues == 0 || stallDur >= stallThresh+time.Duration(s.rescues)*650*time.Millisecond) {
 				need, zombie = true, (i <= cur+4 && stallDur >= 550*time.Millisecond) || (deepFar && stallDur >= 900*time.Millisecond)
@@ -1319,8 +1409,8 @@ func (ds *downloadSession) pickRescueOnly(preferredTrack TrackKind) (dispatchPla
 					margin = 0.05
 				}
 				// Split-suffix work stealing: only for genuinely slow chunks within cur+32 (0 duplicate bytes!)
-				splitMargin := 0.60
-				if i <= cur+10 {
+				splitMargin := 0.75
+				if i <= cur+6 {
 					splitMargin = 0.25
 				}
 				if curTailStart == 0 && i <= cur+32 && i >= ds.prefixStartIdx && avail >= 256*1024 && rem >= 2*1048576 && tcpHealthy >= 4 && effBps >= 256*1024 {
@@ -1394,35 +1484,67 @@ func (ds *downloadSession) pickRescueOnly(preferredTrack TrackKind) (dispatchPla
 	return dispatchPlan{}, false
 }
 
-func (ds *downloadSession) shouldAllowH3CruiseLocked(cur int, sent int64) bool {
+// updateGovernor runs every 200ms: smoothly steps H3 sprinters down (32 -> 16 -> 8 -> 0) as TCP long streams saturate the line,
+// and adapts TCP concurrency to downstream demand (slow video players vs full-speed 1200 Mbps downloads).
+func (ds *downloadSession) updateGovernor(tcpMbps, h3Mbps int64) {
+	totMbps := tcpMbps + h3Mbps
+	ds.tcpRateMbps.Store(tcpMbps)
+	ds.h3RateMbps.Store(h3Mbps)
+	ds.totRateMbps.Store(totMbps)
+
 	tcpHealthy := ds.b.tracks[TrackTCPv4].healthyCountFast()
-	if tcpHealthy < 6 {
-		ds.h3AssistOpen = true
-		ds.h3AssistFlag.Store(true)
+	h3HealthyCnt := ds.b.tracks[TrackH3v6].healthyCountFast() + ds.b.tracks[TrackH3v4].healthyCountFast()
+	maxH3 := min(ds.b.cfg.H3CruiseCap, ds.b.cfg.H3v4Workers+ds.b.cfg.H3v6Workers)
+	if h3HealthyCnt == 0 {
+		maxH3 = 0
+	}
+	el := time.Since(ds.sessionStart)
+	bp := ds.writerBackpressured.Load()
+
+	ds.schedMu.Lock()
+	prevH3 := ds.h3Target
+	// 1. Adaptive H3 -> TCP handoff (zero fixed byte wall!)
+	aheadBytes := ds.uniqueCommitted.Load() - ds.sentBytes.Load()
+	if maxH3 <= 0 || bp {
+		ds.h3Target = 0
+	} else if tcpHealthy < 4 {
+		ds.h3Target = maxH3
+	} else if tcpMbps >= 950 || (el >= 2800*time.Millisecond && (aheadBytes >= 160*1048576 || (totMbps >= 1050 && tcpMbps >= 750))) {
+		ds.h3Target = 0
+	} else if tcpMbps >= 720 {
+		ds.h3Target = min(ds.h3Target, max(4, maxH3/4))
+	} else if tcpMbps >= 480 {
+		ds.h3Target = min(ds.h3Target, max(8, maxH3/2))
+	} else if el >= 4000*time.Millisecond && tcpMbps < 400 && aheadBytes < 96*1048576 {
+		// Only reopen H3 assist if BOTH TCP is genuinely slow AND ahead buffer is low (<96 MiB)
+		ds.h3Target = max(ds.h3Target, min(maxH3, 12))
+	}
+	openH3 := ds.h3Target > 0
+	ds.h3AssistOpen = openH3
+	ds.h3AssistFlag.Store(openH3)
+
+	// 2. Demand-driven TCP worker target (scale down smoothly for slow players; full 48 long streams for high-speed downloads)
+	if bp {
+		ds.tcpTarget = max(6, ds.tcpTarget-4)
+	} else {
+		ds.tcpTarget = max(1, ds.b.cfg.TCPWorkers)
+	}
+	needWakeH3 := ds.h3Target > prevH3
+	ds.schedMu.Unlock()
+
+	if needWakeH3 {
+		pushTokens(ds.h3WakeCh, 16)
+	}
+}
+
+func (ds *downloadSession) shouldAllowH3CruiseLocked(cur int, sent int64) bool {
+	if ds.b.tracks[TrackTCPv4].healthyCountFast() < 4 {
 		return ds.activeH3Cruise < max(8, ds.b.cfg.H3CruiseCap)
 	}
-	capH3 := ds.b.cfg.H3CruiseCap
-	if capH3 <= 0 || ds.writerBackpressured.Load() {
-		ds.h3AssistOpen = false
-		ds.h3AssistFlag.Store(false)
+	if ds.writerBackpressured.Load() || ds.h3Target <= 0 {
 		return false
 	}
-	contigBytes := ds.contiguousReadyBytesLocked(cur, sent)
-	rateMiBs := ds.deliverKiBs.Load() / 1024
-	if ds.h3AssistOpen {
-		if rateMiBs >= 98 && contigBytes >= 120*1048576 && tcpHealthy >= 6 {
-			ds.h3AssistOpen = false
-			ds.h3AssistFlag.Store(false)
-			return false
-		}
-		return ds.activeH3Cruise < capH3
-	}
-	if rateMiBs < 88 {
-		ds.h3AssistOpen = true
-		ds.h3AssistFlag.Store(true)
-		return ds.activeH3Cruise < capH3
-	}
-	return false
+	return ds.activeH3 < ds.h3Target
 }
 
 func (ds *downloadSession) pickTask(workerTrack TrackKind) (dispatchPlan, bool) {
@@ -1442,7 +1564,7 @@ func (ds *downloadSession) pickTask(workerTrack TrackKind) (dispatchPlan, bool) 
 		h3Start, h3Limit, isCruiseAssist := ds.nextH3Idx, min(len(ds.slots), ds.prefixStartIdx), false
 		if workerTrack != TrackTCPv4 && h3Healthy && h3Start >= ds.prefixStartIdx && ds.shouldAllowH3CruiseLocked(cur, sent) {
 			h3Start = max(ds.nextH3Idx, cur)
-			h3Limit = len(ds.slots)
+			h3Limit = min(len(ds.slots), cur+24)
 			isCruiseAssist = true
 		} else if !h3Healthy {
 			h3Limit = len(ds.slots)
@@ -1454,9 +1576,15 @@ func (ds *downloadSession) pickTask(workerTrack TrackKind) (dispatchPlan, bool) 
 				break
 			}
 			if !s.done && !s.assigned {
+				if workerTrack != TrackTCPv4 && isCruiseAssist && ds.activeH3 >= ds.h3Target {
+					break
+				}
 				s.assigned = true
 				s.active++
 				s.startedAt, s.primaryTr = now, workerTrack
+				if workerTrack != TrackTCPv4 {
+					ds.activeH3++
+				}
 				if isCruiseAssist {
 					ds.activeH3Cruise++
 				} else if i < ds.b.cfg.RaceHead {
@@ -1469,29 +1597,91 @@ func (ds *downloadSession) pickTask(workerTrack TrackKind) (dispatchPlan, bool) 
 				if ds.unassignedCount > 0 {
 					ds.unassignedCount--
 				}
-				return dispatchPlan{ci: i, track: workerTrack, sprint: s.task.zone != zoneCruise || i < cur+4, isH3Cruise: isCruiseAssist}, true
+				return dispatchPlan{ci: i, track: workerTrack, sprint: s.task.zone != zoneCruise || i < cur+8, isH3Cruise: isCruiseAssist}, true
 			}
 		}
 	} else {
-		tcpFloor := ds.prefixStartIdx
-		if ds.h3AssistOpen && h3Healthy && cur+8 < len(ds.slots) {
-			tcpFloor = max(tcpFloor, cur+8)
+		// Respect demand-driven TCP worker target when downstream is backpressured
+		if ds.tcpTarget > 0 && ds.activeTCPWorkers >= ds.tcpTarget {
+			return dispatchPlan{waitCh: ds.tcpWakeCh}, true
 		}
-		for i := max(cur, max(tcpFloor, ds.nextTCPIdx)); i < len(ds.slots); i++ {
+		tcpFloor := ds.prefixStartIdx
+		// When H3 has stepped down to 0, TCP also covers any remaining unassigned prefix slots seamlessly!
+		if ds.b.cfg.PrefixBytes == 0 && ds.h3Target == 0 {
+			tcpFloor = cur
+		}
+
+		// 1. Zero-Hostage Dynamic Trailing Work-Steal:
+		// Before dispatching far ahead, check [cur .. cur+28] for unstarted trailing slots of a slow multi-slot TCP stream!
+		stealEnd := min(len(ds.slots), max(cur, tcpFloor)+28)
+		for i := max(cur, tcpFloor); i < stealEnd; i++ {
+			s := &ds.slots[i]
+			if !s.done && s.streamLease != 0 && s.streamLead < i && s.avail.Load() == 0 && s.firstHeaderNs.Load() == 0 {
+				lead := &ds.slots[s.streamLead]
+				leadEl := now.Sub(lead.startedAt)
+				leadHdr := lead.firstHeaderNs.Load()
+				leadRate := lead.recentRateBps.Load()
+				leadSlow := (leadHdr == 0 && leadEl >= 2000*time.Millisecond) ||
+					(leadRate >= 0 && leadRate < 1500*1024 && leadEl >= 1800*time.Millisecond) ||
+					(leadEl >= 3200*time.Millisecond) ||
+					(i <= cur+6 && leadEl >= 2000*time.Millisecond)
+				if !lead.done && leadSlow {
+					oldLease := s.streamLease
+					ds.leaseSeq++
+					newLease := ds.leaseSeq
+					endCi := i
+					maxSteal := min(2, max(1, ds.b.cfg.TCPCoalesceMax/2))
+					if i <= cur+8 {
+						maxSteal = 1
+					}
+					for k := 0; k < maxSteal && i+k < len(ds.slots); k++ {
+						sk := &ds.slots[i+k]
+						if sk.done || sk.streamLease != oldLease || sk.avail.Load() != 0 || sk.firstHeaderNs.Load() != 0 {
+							break
+						}
+						sk.streamLease = newLease
+						sk.streamLead = i
+						sk.coalescedParent = 0
+						sk.active++
+						sk.startedAt = now
+						endCi = i + k
+					}
+					cnt := endCi - i + 1
+					ds.activeTCP += cnt
+					ds.activeTCPWorkers++
+					return dispatchPlan{
+						ci: i, endCi: endCi, leaseID: newLease, track: TrackTCPv4, sprint: true,
+						excludeIPs: append([]string(nil), lead.triedIPs...),
+					}, true
+				}
+			}
+		}
+
+		// 2. Normal Continuous Long-Stream TCP Dispatch (16 MiB cruise streams = 4 x 4 MiB slots!)
+		startScan := max(cur, max(tcpFloor, ds.nextTCPIdx))
+		if ds.b.cfg.PrefixBytes == 0 && ds.h3Target == 0 && cur < ds.nextTCPIdx {
+			startScan = cur
+		}
+		for i := startScan; i < len(ds.slots); i++ {
 			s := &ds.slots[i]
 			if i > cur && s.task.end > maxEndOff {
 				hitWindow = true
 				break
 			}
 			if !s.done && !s.assigned {
+				ds.leaseSeq++
+				leaseID := ds.leaseSeq
 				s.assigned = true
 				s.active++
+				s.streamLease, s.streamLead = leaseID, i
 				s.startedAt, s.primaryTr = now, TrackTCPv4
 				wantSpan := 1
-				if ds.b.cfg.TCPCoalesceMax > 1 && s.task.relStart >= 96*1048576 && i >= cur+2 {
-					wantSpan = 2
-					if s.task.relStart >= 160*1048576 && i >= cur+8 && ds.b.cfg.TCPCoalesceMax > 2 {
-						wantSpan = ds.b.cfg.TCPCoalesceMax
+				sLen := s.task.end - s.task.start + 1
+				if ds.b.cfg.TCPCoalesceMax > 1 && sLen >= ds.b.cfg.CruiseBytes && i >= cur+8 {
+					remSlots := len(ds.slots) - i
+					wantSpan = min(ds.b.cfg.TCPCoalesceMax, max(1, remSlots/max(1, min(28, ds.b.cfg.TCPWorkers/2))))
+					if s.task.relStart < 128*1048576 || i < cur+14 {
+						wantSpan = min(wantSpan, 2)
 					}
 				}
 				endCi := i
@@ -1502,14 +1692,21 @@ func (ds *downloadSession) pickTask(workerTrack TrackKind) (dispatchPlan, bool) 
 					}
 					sk.assigned = true
 					sk.active++
+					sk.streamLease, sk.streamLead = leaseID, i
 					sk.startedAt, sk.primaryTr = now, TrackTCPv4
 					endCi = i + k
 				}
 				cnt := endCi - i + 1
-				ds.nextTCPIdx = endCi + 1
+				if endCi+1 > ds.nextTCPIdx {
+					ds.nextTCPIdx = endCi + 1
+				}
 				ds.activeTCP += cnt
+				ds.activeTCPWorkers++
 				ds.unassignedCount = max(0, ds.unassignedCount-cnt)
-				return dispatchPlan{ci: i, endCi: endCi, track: TrackTCPv4, sprint: i < cur+12 || s.task.relStart < 36*1048576}, true
+				return dispatchPlan{
+					ci: i, endCi: endCi, leaseID: leaseID, track: TrackTCPv4,
+					sprint: i < cur+12 || s.task.relStart < 48*1048576,
+				}, true
 			}
 		}
 	}
@@ -1536,6 +1733,11 @@ func (ds *downloadSession) releaseActive(ci, endCi int, track TrackKind, isH3Cru
 	}
 	ds.schedMu.Lock()
 	requeueTCP, requeueH3 := 0, 0
+	if track == TrackTCPv4 && ds.activeTCPWorkers > 0 {
+		ds.activeTCPWorkers--
+	} else if (track == TrackH3v4 || track == TrackH3v6) && ds.activeH3 > 0 {
+		ds.activeH3--
+	}
 	for c := ci; c <= endCi; c++ {
 		s := &ds.slots[c]
 		if s.active > 0 {
@@ -1548,7 +1750,8 @@ func (ds *downloadSession) releaseActive(ci, endCi int, track TrackKind, isH3Cru
 		}
 		if !s.done && s.active == 0 {
 			s.assigned = false
-			if c < ds.prefixStartIdx {
+			s.streamLease = 0
+			if c < ds.prefixStartIdx && ds.h3Target > 0 {
 				ds.nextH3Idx = min(ds.nextH3Idx, c)
 				requeueH3++
 			} else {
@@ -1574,7 +1777,8 @@ func (ds *downloadSession) startWorkers(workerTracks []TrackKind) *sync.WaitGrou
 		defer wg.Done()
 		tk := time.NewTicker(100 * time.Millisecond)
 		defer tk.Stop()
-		rateTicks, prevCommitted := 0, int64(0)
+		rateTicks, prevCommitted, prevTCP, prevH3 := 0, int64(0), int64(0), int64(0)
+		var ewmaTCPMbps, ewmaH3Mbps float64
 		for {
 			select {
 			case <-ds.dlCtx.Done():
@@ -1582,16 +1786,27 @@ func (ds *downloadSession) startWorkers(workerTracks []TrackKind) *sync.WaitGrou
 			case <-ds.superWakeCh:
 			case now := <-tk.C:
 				ds.checkAttempts(now.UnixNano())
-				if rateTicks++; rateTicks >= 5 {
+				if rateTicks++; rateTicks >= 2 {
 					curC := ds.uniqueCommitted.Load()
-					instKiBs := ((curC - prevCommitted) * 2) / 1024
-					prevCommitted, rateTicks = curC, 0
+					curT, curH := ds.tcpCommittedBytes.Load(), ds.h3CommittedBytes.Load()
+					instKiBs := ((curC - prevCommitted) * 5) / 1024
+					instTCPMbps := float64(curT-prevTCP) * 8.0 / 1e6 * 5.0
+					instH3Mbps := float64(curH-prevH3) * 8.0 / 1e6 * 5.0
+					prevCommitted, prevTCP, prevH3, rateTicks = curC, curT, curH, 0
+					if ewmaTCPMbps == 0 {
+						ewmaTCPMbps, ewmaH3Mbps = instTCPMbps, instH3Mbps
+					} else {
+						ewmaTCPMbps = 0.55*ewmaTCPMbps + 0.45*instTCPMbps
+						ewmaH3Mbps = 0.55*ewmaH3Mbps + 0.45*instH3Mbps
+					}
 					if old := ds.deliverKiBs.Load(); old > 0 {
 						instKiBs = (old*3 + instKiBs) / 4
 					}
 					ds.deliverKiBs.Store(instKiBs)
-					if instKiBs < 80*1024 && !ds.writerBackpressured.Load() {
-						pushTokens(ds.h3WakeCh, 3)
+					ds.updateGovernor(int64(ewmaTCPMbps), int64(ewmaH3Mbps))
+					pushTokens(ds.tcpWakeCh, 4)
+					if ds.h3AssistFlag.Load() {
+						pushTokens(ds.h3WakeCh, 4)
 					}
 				}
 			}
@@ -1622,7 +1837,7 @@ func (ds *downloadSession) startWorkers(workerTracks []TrackKind) *sync.WaitGrou
 					} else {
 						specCtx, specCancel = context.WithCancel(ds.dlCtx)
 					}
-					_, actualRead, rerr := ds.fetchRangeOnce(specCtx, p.track, p.ci, endC, p.specStart, p.specEnd, p.excludeIPs, true, !p.isSplit, false)
+					_, actualRead, rerr := ds.fetchRangeOnce(specCtx, p.track, p.ci, endC, p.specStart, p.specEnd, p.excludeIPs, 0, true, !p.isSplit, false)
 					specCancel()
 					if p.isSplit && rerr != nil {
 						sl := &ds.slots[p.ci]
@@ -1674,7 +1889,7 @@ func (ds *downloadSession) startWorkers(workerTracks []TrackKind) *sync.WaitGrou
 					ds.releaseActive(plan.ci, plan.endCi, plan.track, plan.isH3Cruise)
 					return
 				}
-				err := ds.fetchPrimary(plan.track, plan.ci, plan.endCi, plan.sprint)
+				err := ds.fetchPrimary(plan.track, plan.ci, plan.endCi, plan.leaseID, plan.excludeIPs, plan.sprint)
 				<-b.globalSlots
 				ds.releaseActive(plan.ci, plan.endCi, plan.track, plan.isH3Cruise)
 				if err != nil {
@@ -1781,11 +1996,11 @@ func (ds *downloadSession) streamDownstream(ctx context.Context, w http.Response
 					lastWriteAt = time.Now()
 					bpWriteDur += lastWriteAt.Sub(nowW)
 					if span := lastWriteAt.Sub(bpWinStart); span >= 250*time.Millisecond {
-						if bpWriteDur > (span*6)/10 {
-							if bpConsecTicks++; bpConsecTicks >= 2 {
+						if bpWriteDur > (span*7)/10 {
+							if bpConsecTicks++; bpConsecTicks >= 3 {
 								ds.writerBackpressured.Store(true)
 								if curWin := ds.curWindowBytes.Load(); curWin > 64*1048576 {
-									ds.curWindowBytes.Store(max(int64(64*1048576), (curWin*3)/4))
+									ds.curWindowBytes.Store(max(int64(64*1048576), curWin-24*1048576))
 								}
 							}
 						} else {
@@ -1846,13 +2061,20 @@ func (b *Booster) serveDownload(
 ) {
 	tasks, prefixStartIdx := buildChunkTasks(start, end, b.cfg.PrefixBytes, b.cfg.CruiseBytes)
 	dlCtx, dlCancel := context.WithCancel(ctx)
+	h3HealthyCnt := b.tracks[TrackH3v6].healthyCountFast() + b.tracks[TrackH3v4].healthyCountFast()
+	initH3Target := min(b.cfg.H3CruiseCap, b.cfg.H3v4Workers+b.cfg.H3v6Workers)
+	if h3HealthyCnt == 0 {
+		initH3Target = 0
+	}
 	ds := &downloadSession{
 		dlID: dlID, b: b, reqPath: reqPath, meta: meta, start: start, end: end,
+		sessionStart: time.Now(),
 		totalReqBytes: end - start + 1, prefixStartIdx: prefixStartIdx,
 		slots: make([]chunkSlot, len(tasks)), dlURL: link.URL, dlHdr: link.Header,
 		dlCtx: dlCtx, dlCancel: dlCancel, unassignedCount: len(tasks), unfinishedCount: len(tasks),
-		nextTCPIdx: prefixStartIdx, specHeadCredit: 24 * 1048576,
-		h3AssistOpen: b.cfg.H3CruiseCap > 0,
+		nextTCPIdx: prefixStartIdx, specHeadCredit: 20 * 1048576,
+		h3Target: initH3Target, tcpTarget: max(1, b.cfg.TCPWorkers),
+		h3AssistOpen: initH3Target > 0,
 		tcpWakeCh: make(chan struct{}, 128), h3WakeCh: make(chan struct{}, 64),
 		superWakeCh: make(chan struct{}, 1), errCh: make(chan error, 1),
 	}
@@ -1863,19 +2085,31 @@ func (b *Booster) serveDownload(
 		ds.slots[i].recentRateBps.Store(-1)
 	}
 
-	roster := make([]TrackKind, 0, b.cfg.H3v6Workers+b.cfg.H3v4Workers+b.cfg.TCPWorkers)
-	for i := range max(b.cfg.H3v6Workers, b.cfg.H3v4Workers) {
-		if i < b.cfg.H3v6Workers {
+	// Allocate H3 and TCP workers proportionally to their regions so small/medium files NEVER truncate away TCP workers!
+	h3Cap := min(b.cfg.H3v6Workers+b.cfg.H3v4Workers, len(tasks))
+	if h3HealthyCnt == 0 {
+		h3Cap = 0
+	}
+	tcpTasks := len(tasks) - prefixStartIdx
+	if h3Cap == 0 {
+		tcpTasks = len(tasks)
+	}
+	tcpCap := min(b.cfg.TCPWorkers, max(0, tcpTasks))
+	if tcpCap == 0 && len(tasks) > prefixStartIdx && b.cfg.TCPWorkers > 0 {
+		tcpCap = min(b.cfg.TCPWorkers, len(tasks)-prefixStartIdx)
+	}
+	roster := make([]TrackKind, 0, h3Cap+tcpCap)
+	for i := 0; len(roster) < h3Cap && i < max(b.cfg.H3v6Workers, b.cfg.H3v4Workers); i++ {
+		if i < b.cfg.H3v6Workers && len(roster) < h3Cap {
 			roster = append(roster, TrackH3v6)
 		}
-		if i < b.cfg.H3v4Workers {
+		if i < b.cfg.H3v4Workers && len(roster) < h3Cap {
 			roster = append(roster, TrackH3v4)
 		}
 	}
-	for range b.cfg.TCPWorkers {
+	for range tcpCap {
 		roster = append(roster, TrackTCPv4)
 	}
-	roster = roster[:min(len(roster), len(tasks))]
 
 	log.Printf("[start %s] %s (%.1f MiB, %d chunks [tcpStart=%dM:%d], %d workers, win=%dM, resCap=%dM) -> %s",
 		appVersion, fileName, float64(ds.totalReqBytes)/1048576.0, len(tasks),

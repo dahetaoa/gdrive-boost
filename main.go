@@ -31,7 +31,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-const appVersion = "v8.1"
+const appVersion = "v9.0"
 
 type (
 	TrackKind     string
@@ -131,7 +131,7 @@ func (u *sharedUDPBus) get() (*quic.Transport, error) {
 		if err != nil {
 			return nil, err
 		}
-		_ = conn.SetReadBuffer(6 * 1024 * 1024)
+		_ = conn.SetReadBuffer(12 * 1024 * 1024)
 		_ = conn.SetWriteBuffer(1 * 1024 * 1024)
 		u.udpConn, u.tr = conn, &quic.Transport{Conn: conn}
 	}
@@ -192,13 +192,13 @@ func makeTCPTransport(targetIP string, rcvBuf int) *http.Transport {
 		},
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, ClientSessionCache: sharedTLSCache},
 		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   48,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       75 * time.Second,
 		TLSHandshakeTimeout:   2800 * time.Millisecond,
 		ResponseHeaderTimeout: 5500 * time.Millisecond,
 		DisableCompression:    true,
-		ReadBufferSize:        64 * 1024,
+		ReadBufferSize:        128 * 1024,
 		WriteBufferSize:       8 * 1024,
 	}
 }
@@ -217,8 +217,8 @@ func makeH3Transport(targetIP string, isV6 bool, bus *sharedUDPBus) (*http3.Tran
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, ClientSessionCache: sharedTLSCache},
 		QUICConfig: &quic.Config{
 			MaxIdleTimeout: 60 * time.Second, HandshakeIdleTimeout: 3000 * time.Millisecond,
-			InitialStreamReceiveWindow: 2 * 1048576, MaxStreamReceiveWindow: 6 * 1048576,
-			InitialConnectionReceiveWindow: 4 * 1048576, MaxConnectionReceiveWindow: 12 * 1048576,
+			InitialStreamReceiveWindow: 4 * 1048576, MaxStreamReceiveWindow: 12 * 1048576,
+			InitialConnectionReceiveWindow: 8 * 1048576, MaxConnectionReceiveWindow: 24 * 1048576,
 			TokenStore: sharedQUICTokenStore,
 		},
 		Dial: func(ctx context.Context, addr string, tc *tls.Config, qcfg *quic.Config) (*quic.Conn, error) {
@@ -834,7 +834,7 @@ func (b *Booster) keepWarmLoop() {
 			for _, spec := range []struct {
 				k        TrackKind
 				lim, par int
-			}{{TrackH3v6, 12, 1}, {TrackH3v4, 12, 1}, {TrackTCPv4, 15, max(1, b.cfg.TCPWarmConns)}} {
+			}{{TrackH3v6, 16, 1}, {TrackH3v4, 18, 1}, {TrackTCPv4, 15, max(1, b.cfg.TCPWarmConns)}} {
 				var snaps []epSnapshot
 				for _, ep := range b.tracks[spec.k].allEndpoints() {
 					if s := ep.snapshot(now); s.state != StateQuarantined {
@@ -934,18 +934,23 @@ func (b *Booster) reloadAllTracks(initial bool) {
 
 func (b *Booster) pickAcquireOnTrack(preferred TrackKind, excludeIPs []string, sprint bool) (*endpoint, func(), bool) {
 	order := []TrackKind{preferred, TrackH3v6, TrackH3v4, TrackTCPv4}
-	for _, allowHO := range []bool{false, true} {
-		seen := make(map[TrackKind]bool, 3)
-		for _, k := range order {
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			if tp := b.tracks[k]; tp != nil {
-				if ep, rel, ho := tp.pickAcquire(excludeIPs, sprint, allowHO); ep != nil {
-					return ep, rel, ho
+	for _, useExcl := range [][]string{excludeIPs, nil} {
+		for _, allowHO := range []bool{false, true} {
+			seen := make(map[TrackKind]bool, 3)
+			for _, k := range order {
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				if tp := b.tracks[k]; tp != nil {
+					if ep, rel, ho := tp.pickAcquire(useExcl, sprint, allowHO); ep != nil {
+						return ep, rel, ho
+					}
 				}
 			}
+		}
+		if len(excludeIPs) == 0 {
+			break
 		}
 	}
 	return nil, nil, false
@@ -1353,25 +1358,25 @@ func main() {
 	h3v4File := flag.String("h3v4-file", "/etc/gdrive-boost/direct-h3-v4.txt", "direct Google IPv4 HTTP/3 GFE pool")
 	h3v6File := flag.String("h3v6-file", "/etc/gdrive-boost/direct-h3-v6.txt", "direct Google IPv6 HTTP/3 GFE pool")
 	spoolDir := flag.String("spool-dir", "/var/cache/gdrive-boost", "fallback spool directory")
-	maxSlots := flag.Int("max-slots", 176, "global active upstream request slot cap")
-	specSlots := flag.Int("spec-slots", 32, "global speculative/rescue slot cap")
-	tcpWorkers := flag.Int("tcp-workers", 144, "per-download TCPv4 freight workers")
-	h3v4Workers := flag.Int("h3v4-workers", 12, "per-download H3v4 sprinter workers")
-	h3v6Workers := flag.Int("h3v6-workers", 12, "per-download H3v6 sprinter workers")
-	windowMB := flag.Int64("window-mb", 896, "logical dispatch lookahead window in MiB")
+	maxSlots := flag.Int("max-slots", 112, "global active upstream request slot cap")
+	specSlots := flag.Int("spec-slots", 24, "global speculative/rescue slot cap")
+	tcpWorkers := flag.Int("tcp-workers", 64, "per-download TCPv4 freight workers")
+	h3v4Workers := flag.Int("h3v4-workers", 16, "per-download H3v4 sprinter workers")
+	h3v6Workers := flag.Int("h3v6-workers", 16, "per-download H3v6 sprinter workers")
+	windowMB := flag.Int64("window-mb", 768, "logical dispatch lookahead window in MiB")
 	residentMB := flag.Int64("resident-mb", 112, "per-download Tier-1 memfd residency cap in MiB")
 	globalResMB := flag.Int64("global-resident-mb", 160, "process-wide Tier-1 memfd residency cap in MiB")
-	prefixMB := flag.Int64("prefix-mb", 2, "H3 sprinter prefix in MiB before TCPv4 cruise starts")
+	prefixMB := flag.Int64("prefix-mb", 0, "H3 sprinter prefix in MiB before TCPv4 cruise starts")
 	cruiseMB := flag.Int64("cruise-mb", 4, "logical cruise chunk size in MiB")
-	raceHead := flag.Int("race-head", 5, "initial 256KiB head chunks to cross-track race")
+	raceHead := flag.Int("race-head", 8, "initial 256KiB head chunks to cross-track race")
 	h3Lanes := flag.Int("h3-lanes", 1, "HTTP/3 client lanes per H3 IP on shared UDP transport")
-	tcpWarmConns := flag.Int("tcp-warm-conns", 10, "warm TCP+TLS connections per top TCP IP")
+	tcpWarmConns := flag.Int("tcp-warm-conns", 5, "warm TCP+TLS connections per top TCP IP")
 	rcvBufMB := flag.Int("rcvbuf-mb", 0, "deprecated: TCP SO_RCVBUF in MiB (overrides -rcvbuf-kb when >0)")
-	rcvBufKB := flag.Int("rcvbuf-kb", 1024, "TCP SO_RCVBUF in KiB (0 = kernel autotuning)")
+	rcvBufKB := flag.Int("rcvbuf-kb", 0, "TCP SO_RCVBUF in KiB (0 = kernel autotuning)")
 	freeOSMem := flag.Bool("free-os-mem", true, "return idle heap pages to OS when downloads finish")
-	tcpCoalesce := flag.Bool("tcp-coalesce", false, "enable TCPv4 cruise range coalescing")
-	tcpCoalesceMax := flag.Int("tcp-coalesce-max", 3, "max consecutive cruise chunks coalesced per TCPv4 request")
-	h3CruiseCap := flag.Int("h3-cruise-cap", 0, "max H3 adaptive cruise slots when TCPv4 is healthy (0 = TCPv4-only cruise)")
+	tcpCoalesce := flag.Bool("tcp-coalesce", true, "enable TCPv4 cruise range coalescing")
+	tcpCoalesceMax := flag.Int("tcp-coalesce-max", 4, "max consecutive cruise chunks coalesced per TCPv4 request")
+	h3CruiseCap := flag.Int("h3-cruise-cap", 32, "max H3 adaptive cruise slots when TCPv4 is healthy (0 = TCPv4-only cruise)")
 	legacyChunkMB := flag.Int64("chunk-mb", 0, "deprecated alias for -cruise-mb")
 	flag.Parse()
 	if *olistTok == "" {
@@ -1394,7 +1399,7 @@ func main() {
 		MaxSlots: max(4, *maxSlots), SpecSlots: max(1, *specSlots),
 		TCPWorkers: *tcpWorkers, H3v4Workers: *h3v4Workers, H3v6Workers: *h3v6Workers,
 		WindowBytes: max(int64(32), *windowMB) * 1048576, ResidentBytes: max(int64(24), *residentMB) * 1048576,
-		GlobalResCap: max(int64(32), *globalResMB) * 1048576, PrefixBytes: max(int64(2), *prefixMB) * 1048576,
+		GlobalResCap: max(int64(32), *globalResMB) * 1048576, PrefixBytes: max(int64(0), *prefixMB) * 1048576,
 		CruiseBytes: max(int64(1), *cruiseMB) * 1048576, RaceHead: *raceHead, H3Lanes: max(1, *h3Lanes),
 		TCPWarmConns: max(1, *tcpWarmConns), RcvBufBytes: rcvBytes, FreeOSMem: *freeOSMem,
 		TCPCoalesceMax: coalMax, H3CruiseCap: max(0, *h3CruiseCap),

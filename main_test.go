@@ -659,3 +659,181 @@ func TestHeadBackstopDoesNotLockOutPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestAdaptiveH3ToTCPGovernor(t *testing.T) {
+	b := makeTestBooster(t, Config{TCPWorkers: 64, H3v4Workers: 16, H3v6Workers: 16, H3CruiseCap: 32, WindowBytes: 256 * 1048576})
+	for _, k := range []TrackKind{TrackH3v4, TrackH3v6} {
+		ep := newEndpoint("142.251.2.100", k, 0, 1)
+		ep.state = StateHealthy
+		b.tracks[k].eps = []*endpoint{ep}
+		b.tracks[k].refreshHealthyCount()
+	}
+	for i := range 6 {
+		ep := newEndpoint(fmt.Sprintf("34.92.203.%d", 10+i), TrackTCPv4, 0, 1)
+		ep.state = StateHealthy
+		b.tracks[TrackTCPv4].eps = append(b.tracks[TrackTCPv4].eps, ep)
+	}
+	b.tracks[TrackTCPv4].refreshHealthyCount()
+
+	tasks, pIdx := buildChunkTasks(0, 256*1048576-1, 0, 4*1048576)
+	ds, cancel := makeTestSession(b, 0, 256*1048576, tasks, pIdx)
+	defer cancel()
+	ds.sessionStart = time.Now().Add(-5 * time.Second)
+	ds.h3Target = 32
+
+	// Step down smoothly as TCP ramps: 550 Mbps -> 16, 800 Mbps -> 8, 1020 Mbps -> 0
+	ds.updateGovernor(560, 400)
+	if ds.h3Target != 16 {
+		t.Fatalf("expected h3Target=16 at tcp=560Mbps, got %d", ds.h3Target)
+	}
+	ds.updateGovernor(820, 200)
+	if ds.h3Target != 8 {
+		t.Fatalf("expected h3Target=8 at tcp=820Mbps, got %d", ds.h3Target)
+	}
+	ds.updateGovernor(1050, 50)
+	if ds.h3Target != 0 {
+		t.Fatalf("expected h3Target=0 at tcp=1050Mbps, got %d", ds.h3Target)
+	}
+	// Must NOT falsely reopen when window is full (ahead >= 128 MiB)
+	ds.uniqueCommitted.Store(200 * 1048576)
+	ds.sentBytes.Store(10 * 1048576)
+	ds.updateGovernor(200, 0)
+	if ds.h3Target != 0 {
+		t.Fatalf("falsely reopened H3 when ahead=190MiB: h3Target=%d", ds.h3Target)
+	}
+	// MUST reopen when TCP genuinely degrades (<400 Mbps) AND ahead is low (<96 MiB)
+	ds.sentBytes.Store(180 * 1048576)
+	ds.updateGovernor(250, 0)
+	if ds.h3Target == 0 {
+		t.Fatalf("expected H3 assist to reopen when TCP degraded with low ahead")
+	}
+}
+
+func TestZeroHostageTrailingWorkSteal(t *testing.T) {
+	const totalSz = 256 * 1048576
+	tasks, pIdx := buildChunkTasks(0, totalSz-1, 4*1048576, 4*1048576)
+	b := makeTestBooster(t, Config{WindowBytes: 256 * 1048576, PrefixBytes: 4 * 1048576, CruiseBytes: 4 * 1048576, TCPWorkers: 8, TCPCoalesceMax: 4})
+	for i := range 4 {
+		ep := newEndpoint(fmt.Sprintf("34.92.203.%d", 20+i), TrackTCPv4, 0, 1)
+		ep.state = StateHealthy
+		b.tracks[TrackTCPv4].eps = append(b.tracks[TrackTCPv4].eps, ep)
+	}
+	b.tracks[TrackTCPv4].refreshHealthyCount()
+	epH3 := newEndpoint("142.251.2.100", TrackH3v4, 0, 1)
+	epH3.state = StateHealthy
+	b.tracks[TrackH3v4].eps = []*endpoint{epH3}
+	b.tracks[TrackH3v4].refreshHealthyCount()
+
+	ds, cancel := makeTestSession(b, 0, totalSz, tasks, pIdx)
+	defer cancel()
+	ds.tcpTarget = 8
+
+	// Simulate a slow multi-slot TCP stream owning slots [pIdx .. pIdx+3] whose lead slot stalled >2.5s with no header
+	const oldLease uint64 = 99
+	staleTime := time.Now().Add(-3 * time.Second)
+	for k := range 4 {
+		sl := &ds.slots[pIdx+k]
+		sl.assigned = true
+		sl.active = 1
+		sl.streamLease = oldLease
+		sl.streamLead = pIdx
+		sl.startedAt = staleTime
+		sl.triedIPs = []string{"34.92.203.20"}
+	}
+	ds.nextTCPIdx = pIdx + 4
+	ds.readerIdx.Store(int64(pIdx))
+
+	// Idle TCP worker MUST steal trailing slot pIdx+1 with a brand-new leaseID and exclude lead's slow IP!
+	plan, ok := ds.pickTask(TrackTCPv4)
+	if !ok || plan.waitCh != nil || plan.ci != pIdx+1 || plan.leaseID == 0 || plan.leaseID == oldLease {
+		t.Fatalf("expected trailing work-steal of slot %d, got ok=%v plan=%+v", pIdx+1, ok, plan)
+	}
+	if len(plan.excludeIPs) == 0 || plan.excludeIPs[0] != "34.92.203.20" {
+		t.Fatalf("expected stolen slot to exclude slow lead IP, got %+v", plan.excludeIPs)
+	}
+	if ds.slots[pIdx+1].streamLease != plan.leaseID {
+		t.Fatalf("slot streamLease not updated to new thief lease")
+	}
+}
+
+func TestShadowBeforeKillProtectsFrontier(t *testing.T) {
+	b := makeTestBooster(t, Config{WindowBytes: 64 * 1048576})
+	tasks := []chunkTask{{idx: 0, start: 0, end: 4*1048576 - 1, relStart: 0, zone: zoneCruise}}
+	ds, cancel := makeTestSession(b, 0, 4*1048576, tasks, 0)
+	defer cancel()
+
+	// Sole active attempt on frontier slot 0: checkAttempts MUST NOT kill it on slowTicks, must wake supervisor instead!
+	ds.slots[0].active = 1
+	ep := newEndpoint("34.92.203.20", TrackTCPv4, 0, 1)
+	attCtx, attCancel := context.WithCancel(context.Background())
+	defer attCancel()
+	att := ds.registerAttempt(0, ep, false, 4*1048576, attCancel)
+	att.stage.Store(uint32(stageReadBody))
+	att.lastRecvNs.Store(time.Now().UnixNano())
+	att.slowTicks = 15
+
+	ds.checkAttempts(time.Now().UnixNano())
+	if attCtx.Err() != nil || att.slowKilled.Load() {
+		t.Fatalf("sole frontier attempt was killed before a shadow was launched!")
+	}
+	if len(ds.superWakeCh) == 0 {
+		t.Fatalf("expected checkAttempts to wake supervisor for shadow launch")
+	}
+	// Once a shadow is also active (active == 2), slowTicks MAY safely cull the slow attempt!
+	ds.slots[0].active = 2
+	ds.checkAttempts(time.Now().UnixNano())
+	if attCtx.Err() == nil || !att.slowKilled.Load() {
+		t.Fatalf("expected slow attempt to be culled once shadow is active")
+	}
+}
+
+func TestSmallFileDoesNotStarveTCPWorkers(t *testing.T) {
+	// Regression test: 16 MiB file with 2 MiB prefix (9 tasks) and 24 H3 workers + H3CruiseCap=0
+	// must still spawn TCP workers for the 4 cruise chunks and complete cleanly!
+	const totalSz = 16 * 1048576
+	payload := bytes.Repeat([]byte("0123456789abcdef"), totalSz/16)
+	wantSum := sha256.Sum256(payload)
+
+	var srvURL string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/fs/get":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"name": "16m.bin", "size": totalSz}})
+		case "/api/fs/link":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"url": srvURL + "/raw", "header": map[string][]string{}}})
+		case "/raw":
+			s, e, _, _ := parseRange(r.Header.Get("Range"), totalSz)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, totalSz))
+			w.Header().Set("Content-Length", strconv.FormatInt(e-s+1, 10))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[s : e+1])
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	b := makeTestBooster(t, Config{
+		OpenListAPI: srv.URL, WindowBytes: 64 * 1048576, ResidentBytes: 32 * 1048576, GlobalResCap: 64 * 1048576,
+		PrefixBytes: 2 * 1048576, CruiseBytes: 4 * 1048576, TCPWorkers: 16, H3v4Workers: 12, H3v6Workers: 12, H3CruiseCap: 0,
+	})
+	b.apiClient = srv.Client()
+	for _, k := range []TrackKind{TrackTCPv4, TrackH3v4, TrackH3v6} {
+		b.tracks[k].eps = []*endpoint{{ip: "127.0.0.1", track: k, state: StateHealthy, rts: []http.RoundTripper{srv.Client().Transport}}}
+		b.tracks[k].refreshHealthyCount()
+	}
+	boostSrv := httptest.NewServer(b)
+	defer boostSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", boostSrv.URL+"/16m.bin", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || len(body) != totalSz || sha256.Sum256(body) != wantSum {
+		t.Fatalf("16 MiB download failed: len=%d err=%v", len(body), err)
+	}
+}
