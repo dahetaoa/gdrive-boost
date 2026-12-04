@@ -97,12 +97,19 @@ python3 scripts/gdrive-patrol.py --scan-v6 -o /etc/gdrive-boost/direct-h3-v6.txt
 | `-h3v4-file` | `/etc/gdrive-boost/direct-h3-v4.txt` | Google IPv4 HTTP/3直连节点列表 |
 | `-h3v6-file` | `/etc/gdrive-boost/direct-h3-v6.txt` | Google IPv6 HTTP/3直连节点列表 |
 | `-spool-dir` | `/var/cache/gdrive-boost` | 深窗口 `O_DIRECT` 临时缓存目录 |
+| `-perf-log` | `true` | 开启每次下载从发起到完成的逐秒性能日志记录 |
+| `-perf-log-dir` | `/var/log/gdrive-boost` | 性能日志 JSONL 落盘目录（留空则仅保留内存与终端输出） |
+| `-perf-log-interval` | `1s` | 逐秒采样周期（默认 `1s`，支持下调至 `100ms` 做细粒度调优） |
+| `-perf-log-stdout` | `true` | 下载期间每秒向标准输出打印一行精简实时速度与开销日志 |
+| `-perf-log-max-mb` / `-perf-log-max-files` | `256` / `30` | 性能日志总磁盘上限（MiB）与最多保留文件数，自动轮转清理 |
 
 ### 监控接口与客户端说明
 
 - `GET /healthz` — 存活检测
 - `GET /stats` — 查看各直连节点的延迟、实测速率、连接复用率与成功/失败统计
-- `GET /metrics` — 查看最近20次下载统计（含峰值内存与HTTP/3流量占比，可通过响应头 `X-Download-ID` 对应）
+- `GET /metrics` — 查看最近20次下载统计（含峰值内存、CPU消耗与HTTP/3流量占比，可通过响应头 `X-Download-ID` 对应）
+- `GET /perf` — 查看当前活跃与最近下载的完整性能日志概览（支持 `?limit=N&include_samples=1`）
+- `GET /perf/latest` / `GET /perf/<download_id>` — 获取单次下载从发起到完成的完整性能报告，包含每一秒的速度/各轨速率/缓冲窗口/CPU/RSS/GC/协程/磁盘IO时序、爬坡里程碑、分轨道与分IP明细及关键调度事件；同步实时流式写入 `<perf-log-dir>/perf-YYYY-MM-DD.jsonl`（每行一条 `start` / `tick` / `summary` 记录）
 - **WebDAV客户端**：Infuse、VidHub、Kodi、PotPlayer、VLC、rclone、RaiDrive等跟随302的客户端可直接使用；`rclone mount` 建议参数 `--vfs-cache-mode full --vfs-read-chunk-size 64M --vfs-read-chunk-streams 0`
 
 ---
@@ -113,8 +120,10 @@ python3 scripts/gdrive-patrol.py --scan-v6 -o /etc/gdrive-boost/direct-h3-v6.txt
 .
 ├── main.go                          # 服务端入口、节点连接池、共享UDP传输与HTTP处理
 ├── session.go                       # 并发下载调度、两级缓存与慢流切换
+├── perflog.go                       # 逐秒下载性能日志记录模块、JSONL异步落盘与/perf查询接口
+├── perflog_linux.go / perflog_other.go # Linux进程CPU/RSS/Shmem/IO/FD采集与非Linux回退
 ├── spool_linux.go / spool_other.go  # Linux memfd零拷贝与非Linux回退
-├── main_test.go                     # 竞态单元测试
+├── main_test.go / perflog_test.go   # 竞态单元测试与逐秒性能日志端到端测试
 ├── go.mod / go.sum                  # Go依赖
 ├── scripts/
 │   └── gdrive-patrol.py             # 国内直连节点巡检排序与HTTP/3扫描脚本

@@ -95,12 +95,19 @@ python3 scripts/gdrive-patrol.py --scan-v6 -o /etc/gdrive-boost/direct-h3-v6.txt
 | `-h3v4-file` | `/etc/gdrive-boost/direct-h3-v4.txt` | Direct Google IPv4 HTTP/3 endpoint list |
 | `-h3v6-file` | `/etc/gdrive-boost/direct-h3-v6.txt` | Direct Google IPv6 HTTP/3 endpoint list |
 | `-spool-dir` | `/var/cache/gdrive-boost` | Deep-window `O_DIRECT` spool directory |
+| `-perf-log` | `true` | Enable comprehensive per-second download performance logging |
+| `-perf-log-dir` | `/var/log/gdrive-boost` | Directory for streaming JSONL performance logs (empty = memory/stdout only) |
+| `-perf-log-interval` | `1s` | Per-second telemetry sampling interval (default `1s`, down to `100ms`) |
+| `-perf-log-stdout` | `true` | Print compact per-second throughput and overhead lines to stdout |
+| `-perf-log-max-mb` / `-perf-log-max-files` | `256` / `30` | Disk retention cap (MiB) and max file count with automatic rotation/pruning |
 
 ### Endpoints & Clients
 
 - `GET /healthz` — Liveness check
 - `GET /stats` — Per-endpoint TTFB, live throughput, connection reuse, and success/error counts
-- `GET /metrics` — Recent 20 download summaries (including peak resident memory and HTTP/3 share, matched via `X-Download-ID`)
+- `GET /metrics` — Recent 20 download summaries (including peak resident memory, CPU cost, and HTTP/3 share, matched via `X-Download-ID`)
+- `GET /perf` — Active and recent download performance reports (`?limit=N&include_samples=1`)
+- `GET /perf/latest` / `GET /perf/<download_id>` — Full per-download performance report covering start-to-finish latencies, every-second throughput/track/buffer/CPU/RSS/GC/goroutine/disk-IO time series, ramp milestones, per-track & per-IP breakdowns, and scheduler events; also streamed live to `<perf-log-dir>/perf-YYYY-MM-DD.jsonl` (`start` / `tick` / `summary` envelopes)
 - **WebDAV clients**: Works directly with Infuse, VidHub, Kodi, PotPlayer, VLC, rclone, and RaiDrive; for `rclone mount`, use `--vfs-cache-mode full --vfs-read-chunk-size 64M --vfs-read-chunk-streams 0`
 
 ---
@@ -111,8 +118,10 @@ python3 scripts/gdrive-patrol.py --scan-v6 -o /etc/gdrive-boost/direct-h3-v6.txt
 .
 ├── main.go                          # Server entry, endpoint pools, shared UDP transport, HTTP handlers
 ├── session.go                       # Concurrent session scheduler, two-tier buffer, stall recovery
+├── perflog.go                       # Per-second download performance logger, async JSONL writer & /perf API
+├── perflog_linux.go / perflog_other.go # Linux CPU/RSS/Shmem/IO/FD collector and non-Linux fallback
 ├── spool_linux.go / spool_other.go  # Linux memfd zero-copy and non-Linux fallback
-├── main_test.go                     # Race-tested unit tests
+├── main_test.go / perflog_test.go   # Race-tested unit tests and per-second perf-log E2E tests
 ├── go.mod / go.sum                  # Go dependencies
 ├── scripts/
 │   └── gdrive-patrol.py             # Direct endpoint patrol, ranking, and HTTP/3 scanner

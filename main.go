@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path"
 	"runtime/debug"
 	"sort"
@@ -71,6 +72,7 @@ type Config struct {
 	FreeOSMem                                          bool
 	RaceHead, H3Lanes, TCPWarmConns, RcvBufBytes       int
 	TCPCoalesceMax, H3CruiseCap                        int
+	PerfLog                                            PerfLogConfig
 }
 
 type linkResp struct {
@@ -598,7 +600,7 @@ func newSFCache[T any](expFn func(T) time.Time) sfCache[T] {
 	return sfCache[T]{entries: make(map[string]T), inflight: make(map[string]*inflightCall[T]), expOf: expFn}
 }
 
-func (c *sfCache[T]) do(ctx context.Context, key string, bypass bool, onHit func(*T), fetch func() (T, error)) (T, error) {
+func (c *sfCache[T]) do(ctx context.Context, key string, bypass bool, onHit func(*T), fetch func() (T, error)) (T, bool, error) {
 	now := time.Now()
 	c.mu.Lock()
 	if !bypass {
@@ -608,17 +610,17 @@ func (c *sfCache[T]) do(ctx context.Context, key string, bypass bool, onHit func
 				c.entries[key] = v
 			}
 			c.mu.Unlock()
-			return v, nil
+			return v, true, nil
 		}
 	}
 	if call, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
 		select {
 		case <-call.done:
-			return call.val, call.err
+			return call.val, false, call.err
 		case <-ctx.Done():
 			var zero T
-			return zero, ctx.Err()
+			return zero, false, ctx.Err()
 		}
 	}
 	call := &inflightCall[T]{done: make(chan struct{})}
@@ -642,7 +644,7 @@ func (c *sfCache[T]) do(ctx context.Context, key string, bypass bool, onHit func
 	delete(c.inflight, key)
 	close(call.done)
 	c.mu.Unlock()
-	return val, err
+	return val, false, err
 }
 
 type DownloadMetrics struct {
@@ -650,12 +652,15 @@ type DownloadMetrics struct {
 	Timestamp             string  `json:"timestamp"`
 	FileName              string  `json:"file_name"`
 	RemoteAddr            string  `json:"remote_addr"`
+	Status                string  `json:"status,omitempty"`
 	RequestedMiB          float64 `json:"requested_mib"`
 	DeliveredMiB          float64 `json:"delivered_mib"`
 	Completed             bool    `json:"completed"`
 	DurationS             float64 `json:"duration_s"`
 	AvgMiBs               float64 `json:"avg_mib_s"`
 	AvgMbps               float64 `json:"avg_mbps"`
+	PeakSecMbps           float64 `json:"peak_sec_mbps,omitempty"`
+	SpeedCV               float64 `json:"speed_cv,omitempty"`
 	MetaLinkMs            float64 `json:"meta_link_ms"`
 	FirstUpstreamBodyMs   float64 `json:"first_upstream_body_ms"`
 	FirstDownstreamBodyMs float64 `json:"first_downstream_body_ms"`
@@ -674,6 +679,13 @@ type DownloadMetrics struct {
 	RescuesLaunched       int64   `json:"rescues_launched"`
 	ReusedConnPct         float64 `json:"reused_conn_pct"`
 	TotalAttempts         int64   `json:"total_attempts"`
+	CPUTotalS             float64 `json:"cpu_total_s,omitempty"`
+	CPUsPerGiB            float64 `json:"cpu_s_per_gib,omitempty"`
+	AvgCPUPct             float64 `json:"avg_cpu_pct,omitempty"`
+	PeakCPUPct            float64 `json:"peak_cpu_pct,omitempty"`
+	PeakRSSMiB            float64 `json:"peak_rss_mib,omitempty"`
+	GCCycles              uint64  `json:"gc_cycles,omitempty"`
+	GCCPUS                float64 `json:"gc_cpu_s,omitempty"`
 }
 
 type resBudget struct {
@@ -736,9 +748,10 @@ type Booster struct {
 	directBufPool          sync.Pool
 	activeDLs              atomic.Int64
 	spoolChecked           atomic.Bool
-	dlSeq                  atomic.Uint64
-	metricsMu              sync.Mutex
-	recentMetrics          []DownloadMetrics
+	dlSeq         atomic.Uint64
+	metricsMu     sync.Mutex
+	recentMetrics []DownloadMetrics
+	perf          *PerfLogger
 }
 
 func parseIPListFile(filePath string, wantV6 bool) ([]string, time.Time, error) {
@@ -804,6 +817,7 @@ func newBooster(cfg Config) *Booster {
 		linkCache:   newSFCache(func(l cachedLink) time.Time { return l.ExpiresAt }),
 		ioBufPool:     sync.Pool{New: func() any { return alignedBuf(64 * 1024) }},
 		directBufPool: sync.Pool{New: func() any { return alignedBuf(128 * 1024) }},
+		perf:          newPerfLogger(cfg.PerfLog, cfg.SpoolDir),
 	}
 	b.reloadAllTracks(true)
 	go func() {
@@ -976,10 +990,16 @@ func (b *Booster) callOpenList(ctx context.Context, ep string, bodyObj, out any)
 }
 
 func (b *Booster) getMeta(ctx context.Context, reqPath string) (cachedMeta, error) {
-	return b.getMetaOpt(ctx, reqPath, false)
+	cm, _, err := b.getMetaOptHit(ctx, reqPath, false)
+	return cm, err
 }
 
 func (b *Booster) getMetaOpt(ctx context.Context, reqPath string, forceRefresh bool) (cachedMeta, error) {
+	cm, _, err := b.getMetaOptHit(ctx, reqPath, forceRefresh)
+	return cm, err
+}
+
+func (b *Booster) getMetaOptHit(ctx context.Context, reqPath string, forceRefresh bool) (cachedMeta, bool, error) {
 	onHit := func(cm *cachedMeta) {
 		now := time.Now()
 		if now.After(cm.FreshUntil) && now.After(cm.RefreshAfter) {
@@ -1018,6 +1038,11 @@ func (b *Booster) getMetaOpt(ctx context.Context, reqPath string, forceRefresh b
 }
 
 func (b *Booster) getLink(ctx context.Context, reqPath string, forceRefresh bool) (cachedLink, error) {
+	cl, _, err := b.getLinkHit(ctx, reqPath, forceRefresh)
+	return cl, err
+}
+
+func (b *Booster) getLinkHit(ctx context.Context, reqPath string, forceRefresh bool) (cachedLink, bool, error) {
 	onHit := func(cl *cachedLink) {
 		now := time.Now()
 		if time.Until(cl.ExpiresAt) < 20*time.Minute && now.After(cl.RefreshAfter) {
@@ -1041,19 +1066,42 @@ func (b *Booster) getLink(ctx context.Context, reqPath string, forceRefresh bool
 	})
 }
 
+type metaLinkTiming struct {
+	MetaMs  float64
+	MetaHit bool
+	LinkMs  float64
+	LinkHit bool
+}
+
 func (b *Booster) getMetaAndLink(ctx context.Context, reqPath string) (cachedMeta, cachedLink, error) {
+	cm, cl, _, err := b.getMetaAndLinkTracked(ctx, reqPath)
+	return cm, cl, err
+}
+
+func (b *Booster) getMetaAndLinkTracked(ctx context.Context, reqPath string) (cachedMeta, cachedLink, metaLinkTiming, error) {
 	var wg sync.WaitGroup
 	var cm cachedMeta
 	var cl cachedLink
 	var errM, errL error
+	var tm metaLinkTiming
 	wg.Add(2)
-	go func() { defer wg.Done(); cm, errM = b.getMeta(ctx, reqPath) }()
-	go func() { defer wg.Done(); cl, errL = b.getLink(ctx, reqPath, false) }()
+	go func() {
+		defer wg.Done()
+		t0 := time.Now()
+		cm, tm.MetaHit, errM = b.getMetaOptHit(ctx, reqPath, false)
+		tm.MetaMs = float64(time.Since(t0).Microseconds()) / 1000.0
+	}()
+	go func() {
+		defer wg.Done()
+		t0 := time.Now()
+		cl, tm.LinkHit, errL = b.getLinkHit(ctx, reqPath, false)
+		tm.LinkMs = float64(time.Since(t0).Microseconds()) / 1000.0
+	}()
 	wg.Wait()
 	if errM != nil {
-		return cachedMeta{}, cachedLink{}, errM
+		return cachedMeta{}, cachedLink{}, tm, errM
 	}
-	return cm, cl, errL
+	return cm, cl, tm, errL
 }
 
 func validateUpstreamRange(resp *http.Response, reqStart, reqEnd, expectedTotalSize int64, expectedETag *atomic.Value) error {
@@ -1242,6 +1290,16 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"version": appVersion, "recent": cp})
 		return
+	case "/perf":
+		b.perf.HandlePerfList(w, r)
+		return
+	case "/perf/latest":
+		b.perf.HandlePerfDetail(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/perf/dl-") {
+		b.perf.HandlePerfDetail(w, r)
+		return
 	}
 
 	corsOrigin := b.cfg.CORSOrigin
@@ -1267,15 +1325,20 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tReq, ctx := time.Now(), r.Context()
+	var startProc procSnapshot
+	if r.Method == http.MethodGet && b.perf != nil && b.perf.cfg.Enabled {
+		startProc = captureProcSnapshot()
+	}
 	var (
-		meta cachedMeta
-		link cachedLink
-		err  error
+		meta   cachedMeta
+		link   cachedLink
+		mlTime metaLinkTiming
+		err    error
 	)
 	if r.Method == http.MethodHead {
 		meta, err = b.getMeta(ctx, reqPath)
 	} else {
-		meta, link, err = b.getMetaAndLink(ctx, reqPath)
+		meta, link, mlTime, err = b.getMetaAndLinkTracked(ctx, reqPath)
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
@@ -1298,6 +1361,7 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	metaLinkMs := float64(time.Since(tReq).Microseconds()) / 1000.0
 
 	rangeHdr := r.Header.Get("Range")
+	origRangeHdr := rangeHdr
 	if ifRange := strings.TrimSpace(r.Header.Get("If-Range")); ifRange != "" && rangeHdr != "" {
 		etagMatch := !strings.HasPrefix(ifRange, "W/") && meta.ETag != "" && !strings.HasPrefix(meta.ETag, "W/") && ifRange == meta.ETag
 		dateMatch := meta.LastModified != "" && ifRange == meta.LastModified
@@ -1334,6 +1398,7 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rc := http.NewResponseController(w)
 	_ = rc.Flush()
+	respHeaderMs := float64(time.Since(tReq).Microseconds()) / 1000.0
 
 	b.activeDLs.Add(1)
 	defer func() {
@@ -1346,7 +1411,29 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}(seq)
 		}
 	}()
-	b.serveDownload(ctx, w, rc, r.RemoteAddr, reqPath, dlID, fileName, meta, link, start, end, tReq, metaLinkMs)
+	perfReq := PerfRequestInfo{
+		DownloadID:     dlID,
+		Method:         r.Method,
+		ReqPath:        reqPath,
+		FileName:       fileName,
+		RemoteAddr:     r.RemoteAddr,
+		UserAgent:      r.UserAgent(),
+		RangeHeader:    origRangeHdr,
+		IsPartial:      isPartial,
+		RangeStart:     start,
+		RangeEnd:       end,
+		FileTotalBytes: meta.Size,
+		RequestedBytes: end - start + 1,
+		MetaMs:         mlTime.MetaMs,
+		MetaCacheHit:   mlTime.MetaHit,
+		LinkMs:         mlTime.LinkMs,
+		LinkCacheHit:   mlTime.LinkHit,
+		MetaLinkMs:     metaLinkMs,
+		RespHeaderMs:   respHeaderMs,
+		StartTime:      tReq,
+		StartProc:      startProc,
+	}
+	b.serveDownload(ctx, w, rc, perfReq, meta, link)
 }
 
 func main() {
@@ -1378,6 +1465,14 @@ func main() {
 	tcpCoalesceMax := flag.Int("tcp-coalesce-max", 4, "max consecutive cruise chunks coalesced per TCPv4 request")
 	h3CruiseCap := flag.Int("h3-cruise-cap", 32, "max H3 adaptive cruise slots when TCPv4 is healthy (0 = TCPv4-only cruise)")
 	legacyChunkMB := flag.Int64("chunk-mb", 0, "deprecated alias for -cruise-mb")
+	perfLogEnabled := flag.Bool("perf-log", true, "enable comprehensive per-second download performance logging")
+	perfLogDir := flag.String("perf-log-dir", defaultPerfLogDir, "directory for structured JSONL performance logs (empty = memory/stdout only)")
+	perfLogInterval := flag.Duration("perf-log-interval", defaultPerfInterval, "sampling interval for per-second download telemetry (e.g. 1s, 500ms)")
+	perfLogStdout := flag.Bool("perf-log-stdout", true, "emit compact per-second performance lines to stdout during downloads")
+	perfLogMaxMB := flag.Int64("perf-log-max-mb", defaultPerfMaxTotalMB, "max total disk usage in MiB for persisted performance logs")
+	perfLogMaxFiles := flag.Int("perf-log-max-files", defaultPerfMaxFiles, "max number of performance log files to retain")
+	perfLogRotateMB := flag.Int64("perf-log-rotate-mb", defaultPerfRotateMB, "max single performance log file size in MiB before rotating")
+	perfLogKeepRecent := flag.Int("perf-log-keep-recent", defaultPerfKeepRecent, "number of complete download performance reports retained in memory for /perf")
 	flag.Parse()
 	if *olistTok == "" {
 		*olistTok = os.Getenv("OPENLIST_TOKEN")
@@ -1403,9 +1498,35 @@ func main() {
 		CruiseBytes: max(int64(1), *cruiseMB) * 1048576, RaceHead: *raceHead, H3Lanes: max(1, *h3Lanes),
 		TCPWarmConns: max(1, *tcpWarmConns), RcvBufBytes: rcvBytes, FreeOSMem: *freeOSMem,
 		TCPCoalesceMax: coalMax, H3CruiseCap: max(0, *h3CruiseCap),
+		PerfLog: PerfLogConfig{
+			Enabled:     *perfLogEnabled,
+			Dir:         *perfLogDir,
+			Interval:    *perfLogInterval,
+			Stdout:      *perfLogStdout,
+			MaxFiles:    *perfLogMaxFiles,
+			MaxTotalMB:  *perfLogMaxMB,
+			MaxRotateMB: *perfLogRotateMB,
+			KeepRecent:  *perfLogKeepRecent,
+		},
 	}
-	srv := &http.Server{Addr: cfg.Listen, Handler: newBooster(cfg), ReadHeaderTimeout: 10 * time.Second}
-	log.Printf("[gdrive-boost %s] listening on %s (win=%dM, resCap=%d/%dM, slots=%d+%d, workers tcp=%d/h3v4=%d/h3v6=%d)",
-		appVersion, cfg.Listen, *windowMB, *residentMB, *globalResMB, cfg.MaxSlots, cfg.SpecSlots, cfg.TCPWorkers, cfg.H3v4Workers, cfg.H3v6Workers)
-	log.Fatal(srv.ListenAndServe())
+	booster := newBooster(cfg)
+	srv := &http.Server{Addr: cfg.Listen, Handler: booster, ReadHeaderTimeout: 10 * time.Second}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		log.Printf("[gdrive-boost %s] received %v, shutting down and flushing perf logs...", appVersion, sig)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		booster.perf.Close()
+	}()
+	log.Printf("[gdrive-boost %s] listening on %s (win=%dM, resCap=%d/%dM, slots=%d+%d, workers tcp=%d/h3v4=%d/h3v6=%d, perfLog=%v dir=%q every=%s)",
+		appVersion, cfg.Listen, *windowMB, *residentMB, *globalResMB, cfg.MaxSlots, cfg.SpecSlots, cfg.TCPWorkers, cfg.H3v4Workers, cfg.H3v6Workers,
+		booster.perf.cfg.Enabled, booster.perf.cfg.Dir, booster.perf.cfg.Interval)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		booster.perf.Close()
+		log.Fatal(err)
+	}
+	booster.perf.Close()
 }
