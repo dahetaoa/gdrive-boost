@@ -185,8 +185,10 @@ func (s *sim) check() {
 			if p.span.Lo > p.committed || p.committed > p.span.Hi || i > 0 && d.parts[i-1].span.Hi != p.span.Lo {
 				s.t.Fatalf("invalid partition %+v", p)
 			}
-			if a := st.attempts[p.shadow]; a != nil && a.grant != a.commit {
-				s.t.Fatal("multiple writers for one interval")
+			for _, sid := range []uint64{p.shadow, p.shadow2} {
+				if a := st.attempts[sid]; a != nil && a.grant != a.commit {
+					s.t.Fatal("multiple writers for one interval")
+				}
 			}
 		}
 		if d.openRange && d.next > SeekInitial+SeekFactor*d.sent {
@@ -437,7 +439,7 @@ func TestSchedulerSimulation(t *testing.T) {
 			// Poison the connection actually assigned a substantial primary range;
 			// the ordering of lanes chosen for the first wave is policy-dependent.
 			for _, attempt := range s.startLog {
-				if !attempt.lease.Hedge && attempt.lease.Span.Len() >= 2*MiB {
+				if !attempt.lease.Hedge && attempt.lease.Span.Len() >= MiB {
 					poison = attempt.lease.Lane
 					break
 				}

@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const appVersion = "v10.0"
+const appVersion = "v10.1"
 
 type (
 	TrackKind     string
@@ -212,7 +212,10 @@ type Booster struct {
 	closing              bool
 	oldDrivePath         atomic.Bool
 	nextHeadPrefetch     atomic.Int64
+	dirPrefetchMu        sync.Mutex
+	dirPrefetched        map[string]time.Time
 	activeDLs            atomic.Int64
+	idleFreeing          atomic.Bool
 	dlSeq                atomic.Uint64
 	metricsMu            sync.Mutex
 	recentMetrics        []DownloadMetrics
@@ -486,7 +489,7 @@ func main() {
 	}
 	// Apply a host/cgroup-aware ceiling even when the example unit is
 	// installed unchanged on a small machine. Respect a lower operator limit.
-	heapLimit := int64(512 * MiB)
+	heapLimit := int64(128 * MiB)
 	if m := memoryLimit(); m > 0 {
 		heapLimit = min(heapLimit, m/4)
 	}

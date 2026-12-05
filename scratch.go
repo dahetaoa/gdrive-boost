@@ -20,8 +20,8 @@ func (d *schedulerRuntime) chargeStaging(s *downloadSession, n int64) *stagingCh
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	t := d.st.tun
-	if n <= 0 || n > min(64*MiB, t.GlobalResident/8)-b.used ||
-		n > min(32*MiB, t.Resident/8)-s.stagingUsed {
+	if n <= 0 || n > min(24*MiB, t.GlobalResident/8)-b.used ||
+		n > min(16*MiB, t.Resident/8)-s.stagingUsed {
 		return nil
 	}
 	b.used += n

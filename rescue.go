@@ -15,7 +15,7 @@ func (st *schedState) watchAttempts(out *[]Effect) {
 			continue
 		}
 		for _, p := range s.parts {
-			for _, id := range []uint64{p.owner, p.shadow} {
+			for _, id := range []uint64{p.owner, p.shadow, p.shadow2} {
 				a := st.attempts[id]
 				if a == nil || a.canceled || a.awaitingWire {
 					continue
@@ -41,11 +41,13 @@ func (st *schedState) watchAttempts(out *[]Effect) {
 				dnote(frontier, rescueLabels[reason], ev)
 			}
 			if p.span.Lo < openingFront {
-				if sh := st.attempts[p.shadow]; sh != nil && !sh.canceled && sh.lane.Track != TrackTCPv4 && sh.header.IsZero() && sh.lease.BodyProbe == sh.lease.Span.Len() && st.now.Sub(sh.started) >= st.trackP90(TrackTCPv4)+TCPColdRamp {
-					st.stop(sh, out)
+				for _, sid := range []uint64{p.shadow, p.shadow2} {
+					if sh := st.attempts[sid]; sh != nil && !sh.canceled && sh.lane.Track != TrackTCPv4 && sh.header.IsZero() && sh.lease.BodyProbe > 0 && st.now.Sub(sh.started) >= st.trackP90(TrackTCPv4)+TCPColdRamp {
+						st.stop(sh, out)
+					}
 				}
 			}
-			if a == nil || a.canceled || p.shadow != 0 || p.committed == p.span.Hi || !st.canWork(s) {
+			if a == nil || a.canceled || p.hasShadow() || p.committed == p.span.Hi || !st.canWork(s) {
 				mark(rescueNotEligible)
 				continue
 			}
@@ -264,8 +266,13 @@ func (st *schedState) rescueDelay(l *schedLane) float64 {
 	d := l.node.delay(st.tun, l.ready, 50).Seconds()
 	if !st.hot(l) {
 		ramp := H3ColdRamp.Seconds()
-		if l.Track == TrackTCPv4 || st.warmPrimed(l) {
+		if l.Track == TrackTCPv4 {
 			ramp = TCPColdRamp.Seconds()
+		} else if st.warmPrimed(l) {
+			ramp = TCPColdRamp.Seconds()
+			if l.warmRate >= H3Rate {
+				ramp = RateSample.Seconds()
+			}
 		}
 		rate := st.laneRate(l)
 		if l.rate <= 0 && st.capFill > 0 && st.readers > 0 {

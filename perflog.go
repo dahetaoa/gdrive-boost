@@ -26,7 +26,8 @@ const (
 	defaultPerfMaxTotalMB = 256
 	defaultPerfRotateMB   = 64
 	defaultPerfKeepRecent = 20
-	maxInMemSamples       = 3600
+	maxRecentWithSamples  = 6
+	maxInMemSamples       = 900
 	maxEventsPerDownload  = 256
 	maxTTFBReservoir      = 1024
 )
@@ -787,6 +788,17 @@ func (pl *PerfLogger) finalizeReport(ps *PerfSession, rep *PerfDownloadReport) {
 	delete(pl.active, ps.req.DownloadID)
 	pl.recent = append(pl.recent, rep)
 	pl.index[rep.DownloadID] = rep
+	if len(pl.recent) > maxRecentWithSamples {
+		idx := len(pl.recent) - 1 - maxRecentWithSamples
+		older := pl.recent[idx]
+		if len(older.Samples) > 0 {
+			cp := *older
+			cp.Samples = nil
+			cp.SamplesTruncatedInMem = true
+			pl.recent[idx] = &cp
+			pl.index[cp.DownloadID] = &cp
+		}
+	}
 	for len(pl.recent) > pl.cfg.KeepRecent {
 		evicted := pl.recent[0]
 		pl.recent = pl.recent[1:]
@@ -1557,16 +1569,16 @@ func (ps *PerfSession) Finish(status, errMsg string, written int64) *PerfDownloa
 	ps.RecordEvent(status, fmt.Sprintf("delivered=%.2fMiB err=%s", float64(written)/1048576.0, errMsg))
 
 	rep := ps.buildReport(status, errMsg, written, true, true)
-	ps.logger.finalizeReport(ps, rep)
-
-	// Write summary envelope without duplicating the full samples slice already streamed tick-by-tick.
+	// Build summary envelope before publishing rep to shared pl.recent.
 	summaryForDisk := *rep
 	summaryForDisk.Samples = nil
+	ps.logger.finalizeReport(ps, rep)
+
 	ps.logger.enqueueJSONL(perfLogEnvelope{
 		Type:       "summary",
 		Version:    appVersion,
-		Timestamp:  rep.FinishedAt,
-		DownloadID: rep.DownloadID,
+		Timestamp:  summaryForDisk.FinishedAt,
+		DownloadID: summaryForDisk.DownloadID,
 		Report:     &summaryForDisk,
 	})
 	return rep
@@ -1648,8 +1660,14 @@ func (ps *PerfSession) buildReport(status, errMsg string, written int64, finishe
 	peakRunnable := ps.peakRunnable
 	peakFDs := ps.peakFDs
 
-	samplesCopy := make([]PerfSample, len(ps.samples))
-	copy(samplesCopy, ps.samples)
+	var samplesCopy []PerfSample
+	if finished {
+		samplesCopy = ps.samples
+		ps.samples = nil
+	} else {
+		samplesCopy = make([]PerfSample, len(ps.samples))
+		copy(samplesCopy, ps.samples)
+	}
 	samplesTotal := ps.samplesTotal
 	truncInMem := ps.samplesTruncatedInMem
 	bpSecs := ps.backpressureSecs

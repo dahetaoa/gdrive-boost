@@ -94,12 +94,15 @@ func TestHotAndColdWave(t *testing.T) {
 			if l.Track != TrackTCPv4 && q.Span.Lo < openingFront {
 				copies++
 				bytes += int(q.Span.Len())
-				if !q.Hedge || q.BodyProbe != q.Span.Len() {
+				if !q.Hedge || q.BodyProbe < int64(ReadBuffer) || (q.Span.Lo > 0 && q.BodyProbe != q.Span.Len()) {
 					t.Fatal("QUIC qualified on headers", q)
+				}
+				if !hot && q.Span.Lo > 0 {
+					t.Fatal("cold QUIC sprayed past head piece", q)
 				}
 			}
 		}
-		if tcpEnd < openingFront || copies == 0 || bytes > 8*MiB || !hot && copies != 1 {
+		if tcpEnd < openingFront || copies == 0 || bytes > int(SmallFile+HeadSeed) || !hot && copies > 2 {
 			t.Fatal(tcpEnd, copies, bytes)
 		}
 	}

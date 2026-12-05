@@ -80,7 +80,7 @@ func (st *schedState) choose(s *schedSession, p *interval, pos int64, hedge, bac
 				continue
 			}
 			nearRetry := head && p != nil && p.retries > 0 && a.lease.Session == s.id && a.part.span.Lo > pos
-			if !nearRetry && (a.lease.Session != s.id || a.part.span.Hi > pos || !st.overlapDue(a)) {
+			if !nearRetry && (a.lease.Session != s.id || a.part.span.Hi > pos || !st.overlapDue(a) || l.Track == TrackTCPv4 && tcpFree) {
 				continue
 			}
 		}
@@ -296,7 +296,7 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 	// bounded by the process request-slot cap and the request token bucket.
 	s.target = maxPrimary
 	for _, p := range s.parts {
-		if p.owner == 0 && p.shadow == 0 && p.committed < p.span.Hi && !st.now.Before(p.retryAt) {
+		if p.owner == 0 && !p.hasShadow() && p.committed < p.span.Hi && !st.now.Before(p.retryAt) {
 			l := st.choose(s, p, p.committed, false, false, "")
 			if l != nil {
 				st.start(s, p, l, false, false, out)
@@ -321,6 +321,16 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 	}
 	if s.next >= openingFront && st.now.Before(s.opened.Add(st.tun.TailDelay)) {
 		return false
+	}
+	focusWindow := max(openingFocusWindow, st.trackHeader(TrackTCPv4)+250*time.Millisecond)
+	frontFocus := s.size > openingFront && s.ready < openingFront && st.now.Sub(s.opened) < focusWindow
+	var frontCap int64
+	if frontFocus {
+		frontCap = max(openingFront+32*MiB, s.ready+openingFront)
+		if s.next >= frontCap {
+			dwhy("opening_focus")
+			return false
+		}
 	}
 	// First try to occupy distinct lanes. A second stream does not let us
 	// exceed the per-session body concurrency target.
@@ -358,6 +368,9 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 		s.window = baseWindow
 	}
 	endLimit := s.sent + min(s.window, s.size-s.sent)
+	if frontFocus {
+		endLimit = min(endLimit, frontCap)
+	}
 	size := min(s.size, HeadSeed)
 	if s.size <= SmallFile && s.size > SmallSingle && s.next > 0 {
 		// Leave room in the opening request burst for hedges and for peers.
@@ -387,6 +400,9 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 			fanout := int64(max(2, min(len(st.lanes)/4, st.tun.StartupSlots/4)))
 			size = min(size, max(MinChunk, s.next/min(6, fanout)))
 		}
+		if frontFocus {
+			size = min(size, 4*MiB)
+		}
 
 		size = max(MinSize, size/MinSize*MinSize)
 		// With little backing, keep enough ranges in flight to cover the
@@ -394,11 +410,14 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 		if perSession <= SmallResident {
 			size = min(size, max(int64(spoolBlock), perSession/int64(max(1, maxPrimary/2))))
 		}
+		if !l.lastRedial.IsZero() && l.rate == 0 || l.Track != TrackTCPv4 && st.hasTrack(TrackTCPv4) && (l.rate == 0 || !st.hot(l)) {
+			size = min(size, NearSize)
+		}
 	}
 	staircase := s.next < openingFront && l.Track == TrackTCPv4 && s.size > SmallSingle
 	if staircase {
 		if s.next == 0 {
-			size = 512 << 10
+			size = HeadSeed
 		} else {
 			size = coldPiece(s.coldTCP)
 			known := l.rate
@@ -432,8 +451,6 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 	if l.node.state == StateDegraded || l.node.state == StateHalfOpen || st.now.Before(l.node.drainUntil) {
 		probe := max(MinSize, min(NearSize, int64(rate/max(1, st.reqRate)))/MinSize*MinSize)
 		end = s.next + min(end-s.next, probe)
-	} else if steady && (!l.lastRedial.IsZero() && l.rate == 0 || l.Track != TrackTCPv4 && st.hasTrack(TrackTCPv4) && (l.rate == 0 || !st.hot(l))) {
-		end = s.next + min(end-s.next, NearSize)
 	}
 	p := &interval{span: Span{s.next, end}, committed: s.next}
 	s.parts = append(s.parts, p)
@@ -443,7 +460,7 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 		s.coldTCP++
 	}
 	st.start(s, p, l, false, false, out)
-	if l.Track == TrackTCPv4 && p.span.Lo < 8*MiB {
+	if l.Track == TrackTCPv4 && p.span.Lo < SmallFile {
 		st.openingCopy(s, p, out)
 	}
 	return true
@@ -472,13 +489,26 @@ func (st *schedState) start(s *schedSession, p *interval, l *schedLane, hedge, p
 		}
 		probeCap = min(probeCap, st.tun.GlobalResident/int64(max(1, st.lim.specs))/8)
 		lease.BodyProbe = min(lease.Span.Len(), probeCap)
-		if l.Track != TrackTCPv4 && p.span.Hi <= 8*MiB {
+		if l.Track != TrackTCPv4 && p.span.Lo == 0 {
+			// Micro-chunk streaming takeover on the head piece for hot/primed H3:
+			// 64 KiB proves a live body while delivering fb_ms right after headers.
+			// Cold unprimed H3 must stage the full 256 KiB HeadSeed before revoking TCP.
+			if st.freshBody(l) || st.fastPrimed(l) {
+				lease.BodyProbe = min(lease.Span.Len(), int64(ReadBuffer))
+			} else {
+				lease.BodyProbe = lease.Span.Len()
+			}
+		} else if l.Track != TrackTCPv4 && p.span.Hi <= SmallFile && s.sent == 0 && p.hedged && !p.rescued {
 			lease.BodyProbe = lease.Span.Len()
+		} else if l.Track != TrackTCPv4 && p.span.Lo < openingFront && p.rescued && st.freshBody(l) && l.openingRate >= H3Rate/2 {
+			// Already-hot H3 rescuing a stalled <64 MiB piece needs only 64 KiB
+			// to confirm live delivery before taking over.
+			lease.BodyProbe = min(lease.Span.Len(), int64(ReadBuffer))
 		}
 	}
 	a := &schedAttempt{dialed: l.ready, lease: lease, part: p, lane: l, started: st.now, commit: p.committed, grant: p.committed, stop: p.span.Hi, preflight: preflight}
 	if hedge {
-		p.shadow = lease.ID
+		p.addShadow(lease.ID)
 		st.specs++
 		if !preflight {
 			s.hedges++
@@ -598,7 +628,7 @@ func (st *schedState) prefixFor(s *schedSession) int64 {
 }
 func (st *schedState) startupPrefix() int64 {
 	if st.hasTrack(TrackTCPv4) {
-		return 512 << 10
+		return HeadSeed
 	}
 	return st.tun.PrefixMax
 }
@@ -720,7 +750,7 @@ func (st *schedState) dispatchLifeline(out *[]Effect) {
 				break
 			}
 		}
-		if p != nil && (p.owner != 0 || p.shadow != 0 || st.now.Before(p.retryAt)) {
+		if p != nil && (p.owner != 0 || p.hasShadow() || st.now.Before(p.retryAt)) {
 			continue
 		}
 		if p == nil && s.next != s.ready {
@@ -1176,9 +1206,9 @@ func (st *schedState) steerReadAhead(demanding int) {
 		st.readScale = max(1, .95*st.readScale)
 		return
 	}
-	if st.learnedRate > 0 && st.readScale < 8 && !st.now.Before(st.nextReadProbe) {
+	if st.learnedRate > 0 && st.readScale < 4 && !st.now.Before(st.nextReadProbe) {
 		st.probeScale, st.probeUpstream, st.probeStarted = st.readScale, st.learnedRate, st.now
-		st.readScale = min(8, st.readScale*1.5)
+		st.readScale = min(4, st.readScale*1.5)
 	}
 }
 

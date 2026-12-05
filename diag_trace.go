@@ -167,7 +167,7 @@ func (d *schedulerRuntime) traceTick() {
 			if p.span.Hi <= s.ready {
 				continue
 			}
-			pr := partRow{Lo: mib(p.span.Lo - s.ready), Len: mib(p.span.Len()), Com: mib(p.committed - p.span.Lo), Shadow: p.shadow != 0}
+			pr := partRow{Lo: mib(p.span.Lo - s.ready), Len: mib(p.span.Len()), Com: mib(p.committed - p.span.Lo), Shadow: p.hasShadow()}
 			a := st.attempts[p.owner]
 			switch {
 			case p.committed >= p.span.Hi:

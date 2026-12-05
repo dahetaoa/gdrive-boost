@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -283,6 +284,9 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if !mlTime.MetaHit || !mlTime.LinkHit {
+		b.prefetchDirSiblings(reqPath)
+	}
 	metaLinkMs := float64(time.Since(tReq).Microseconds()) / 1000.0
 
 	rangeHdr := r.Header.Get("Range")
@@ -342,7 +346,19 @@ func (b *Booster) serveDownload(ctx context.Context, w http.ResponseWriter, info
 	}
 	s := &downloadSession{b: b, id: id, base: info.RangeStart, size: meta.Size, reqPath: info.ReqPath, link: link, spool: spool, ctx: ctx, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	b.activeDLs.Add(1)
-	defer b.activeDLs.Add(-1)
+	var sent int64
+	defer func() {
+		if b.activeDLs.Add(-1) == 0 && sent >= SmallFile && b.idleFreeing.CompareAndSwap(false, true) {
+			if !b.runBackground(func() {
+				defer b.idleFreeing.Store(false)
+				if b.ctx.Err() == nil && b.activeDLs.Load() == 0 {
+					debug.FreeOSMemory()
+				}
+			}) {
+				b.idleFreeing.Store(false)
+			}
+		}
+	}()
 	s.perf = newPerfSession(b.perf, s, info)
 	if s.perf != nil && b.spool.Mode != "heap-blocks" {
 		s.perf.memfdChunks.Store(1)
@@ -354,7 +370,9 @@ func (b *Booster) serveDownload(ctx context.Context, w http.ResponseWriter, info
 		_ = rc.SetWriteDeadline(time.Now())
 		close(writeInterrupted)
 	})
-	sent, reclaimed, status, message := s.stream(w, rc, info, meta)
+	var reclaimed int64
+	var status, message string
+	sent, reclaimed, status, message = s.stream(w, rc, info, meta)
 	if !stopInterrupt() {
 		<-writeInterrupted
 	}

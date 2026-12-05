@@ -114,7 +114,7 @@ func (l *wireLane) dialTCP(ctx context.Context, origin string, rate float64) (*w
 	}}
 	tr := l.endpoint.tcp.Clone()
 	window := receiveWindow(l.tun, rate, time.Duration(l.endpoint.rttNs.Load()))
-	tr.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: window, MaxReceiveBufferPerConnection: window * 2}
+	tr.HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: window, MaxReceiveBufferPerConnection: max(MiB, window+window/2)}
 	dial := net.Dialer{Timeout: DialTimeout, KeepAlive: Keepalive, Control: tcpWindowClamp(max(l.tun.TCPClamp, window))}
 	tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
 		c, err := dial.DialContext(ctx, "tcp4", net.JoinHostPort(l.IP, hostPortOr443(addr)))
@@ -158,9 +158,11 @@ func (l *wireLane) dialH3(ctx context.Context, origin string) (*wireConn, error)
 	if tc.ServerName == "" {
 		tc.ServerName = host
 	}
+	initStream := min(l.tun.QUICStream, max(uint64(256<<10), l.tun.QUICStream/2))
+	initConn := min(l.tun.QUICConn, max(uint64(512<<10), l.tun.QUICConn/2))
 	cfg := &quic.Config{HandshakeIdleTimeout: DialTimeout, MaxIdleTimeout: 3 * Keepalive, KeepAlivePeriod: Keepalive, TokenStore: l.endpoint.tokens,
-		InitialStreamReceiveWindow: l.tun.QUICStream, MaxStreamReceiveWindow: l.tun.QUICStream,
-		InitialConnectionReceiveWindow: l.tun.QUICConn, MaxConnectionReceiveWindow: l.tun.QUICConn,
+		InitialStreamReceiveWindow: initStream, MaxStreamReceiveWindow: l.tun.QUICStream,
+		InitialConnectionReceiveWindow: initConn, MaxConnectionReceiveWindow: l.tun.QUICConn,
 	}
 	addr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(port)))
 	q, err := qt.Dial(ctx, addr, tc, cfg)

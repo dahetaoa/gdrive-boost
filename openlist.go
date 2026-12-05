@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -31,6 +32,22 @@ type getResp struct {
 		Size           int64             `json:"size"`
 		IsDir          bool              `json:"is_dir"`
 		HashInfo       map[string]string `json:"hash_info"`
+	} `json:"data"`
+}
+
+type listItem struct {
+	Name     string            `json:"name"`
+	Size     int64             `json:"size"`
+	IsDir    bool              `json:"is_dir"`
+	Modified string            `json:"modified"`
+	HashInfo map[string]string `json:"hash_info"`
+}
+
+type listResp struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    struct {
+		Content []listItem `json:"content"`
 	} `json:"data"`
 }
 
@@ -137,6 +154,26 @@ func (b *Booster) callOpenList(ctx context.Context, ep string, bodyObj, out any)
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
+func metaFromFields(name string, size int64, isDir bool, modified string, hashInfo map[string]string, now time.Time) cachedMeta {
+	etag, lastMod := "", ""
+	for _, k := range []string{"sha256", "sha1", "md5"} {
+		if h := strings.TrimSpace(hashInfo[k]); h != "" {
+			etag = fmt.Sprintf(`"%s"`, h)
+			break
+		}
+	}
+	if etag == "" && modified != "" {
+		etag = fmt.Sprintf(`W/"%d-%s"`, size, modified)
+	}
+	if tm, err := time.Parse(time.RFC3339Nano, modified); err == nil {
+		lastMod = tm.UTC().Format(http.TimeFormat)
+	}
+	return cachedMeta{
+		Size: size, Name: name, IsDir: isDir,
+		ETag: etag, LastModified: lastMod, FreshUntil: now.Add(3 * time.Minute), ExpiresAt: now.Add(60 * time.Minute),
+	}
+}
+
 func (b *Booster) getMeta(ctx context.Context, reqPath string) (cachedMeta, error) {
 	cm, _, err := b.getMetaOptHit(ctx, reqPath, false)
 	return cm, err
@@ -159,24 +196,7 @@ func (b *Booster) getMetaOptHit(ctx context.Context, reqPath string, forceRefres
 		if err := b.callOpenList(b.ctx, "/api/fs/get", map[string]any{"path": reqPath}, &gResp); err != nil || gResp.CodeAlt != 200 {
 			return cachedMeta{}, fmt.Errorf("openlist get failed: %v (%s)", err, gResp.Message)
 		}
-		etag, lastMod := "", ""
-		for _, k := range []string{"sha256", "sha1", "md5"} {
-			if h := strings.TrimSpace(gResp.Data.HashInfo[k]); h != "" {
-				etag = fmt.Sprintf(`"%s"`, h)
-				break
-			}
-		}
-		if etag == "" && gResp.Data.Modified != "" {
-			etag = fmt.Sprintf(`W/"%d-%s"`, gResp.Data.Size, gResp.Data.Modified)
-		}
-		if tm, err := time.Parse(time.RFC3339Nano, gResp.Data.Modified); err == nil {
-			lastMod = tm.UTC().Format(http.TimeFormat)
-		}
-		now := time.Now()
-		return cachedMeta{
-			Size: gResp.Data.Size, Name: gResp.Data.Name, IsDir: gResp.Data.IsDir,
-			ETag: etag, LastModified: lastMod, FreshUntil: now.Add(5 * time.Minute), ExpiresAt: now.Add(60 * time.Minute),
-		}, nil
+		return metaFromFields(gResp.Data.Name, gResp.Data.Size, gResp.Data.IsDir, gResp.Data.Modified, gResp.Data.HashInfo, time.Now()), nil
 	})
 }
 
@@ -189,7 +209,7 @@ func (b *Booster) getLinkHit(ctx context.Context, reqPath string, forceRefresh b
 	onHit := func(cl *cachedLink) {
 		now := time.Now()
 		cl.LastAccess = now
-		if time.Until(cl.ExpiresAt) < 20*time.Minute && now.After(cl.RefreshAfter) {
+		if time.Until(cl.ExpiresAt) < 25*time.Minute && now.After(cl.RefreshAfter) {
 			cl.RefreshAfter = now.Add(30 * time.Second)
 			b.runBackground(func() {
 				rctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
@@ -280,35 +300,152 @@ func (c *sfCache[T]) invalidate(key string) {
 	}
 }
 
-// Refresh a recently accessed link ahead of expiry, even if no new GET has
-// arrived yet. Refreshes retain the last real access, so idle files age out.
+// Refresh recently accessed links and metadata ahead of expiry, even if no new
+// GET has arrived yet. Refreshes retain the last real access, so idle files age out.
 func (b *Booster) refreshRecentLinks(now time.Time) {
 	b.linkCache.mu.Lock()
-	var paths []string
-	for path, link := range b.linkCache.entries {
-		if now.Sub(link.LastAccess) < 30*time.Minute && link.ExpiresAt.Sub(now) < 20*time.Minute && !now.Before(link.RefreshAfter) {
-			link.RefreshAfter = now.Add(30 * time.Second)
-			b.linkCache.entries[path] = link
-			paths = append(paths, path)
+	var linkPaths, activePaths []string
+	for p, link := range b.linkCache.entries {
+		if now.Sub(link.LastAccess) < 40*time.Minute {
+			activePaths = append(activePaths, p)
+			if link.ExpiresAt.Sub(now) < 25*time.Minute && !now.Before(link.RefreshAfter) {
+				link.RefreshAfter = now.Add(30 * time.Second)
+				b.linkCache.entries[p] = link
+				linkPaths = append(linkPaths, p)
+			}
 		}
 	}
 	b.linkCache.mu.Unlock()
-	if len(paths) > 0 {
+
+	var metaPaths []string
+	if len(activePaths) > 0 {
+		b.metaCache.mu.Lock()
+		for _, p := range activePaths {
+			if cm, ok := b.metaCache.entries[p]; ok && now.After(cm.FreshUntil) && !now.Before(cm.RefreshAfter) {
+				cm.RefreshAfter = now.Add(30 * time.Second)
+				b.metaCache.entries[p] = cm
+				metaPaths = append(metaPaths, p)
+			}
+		}
+		b.metaCache.mu.Unlock()
+	}
+
+	if len(linkPaths) > 0 || len(metaPaths) > 0 {
 		b.runBackground(func() {
-			for _, path := range paths {
+			for _, p := range linkPaths {
 				if b.ctx.Err() != nil {
 					return
 				}
-				_, _ = b.getLink(b.ctx, path, true)
+				_, _ = b.getLink(b.ctx, p, true)
+			}
+			for _, p := range metaPaths {
+				if b.ctx.Err() != nil {
+					return
+				}
+				_, _, _ = b.getMetaOptHit(b.ctx, p, true)
 			}
 		})
 	}
 }
 
-func (b *Booster) prefetchHeadLink(path string) {
+func (b *Booster) prefetchHeadLink(reqPath string) {
 	now := time.Now()
 	if prior := b.nextHeadPrefetch.Load(); prior > now.UnixNano() || !b.nextHeadPrefetch.CompareAndSwap(prior, now.Add(HeadPrefetchInterval).UnixNano()) {
 		return
 	}
-	b.runBackground(func() { _, _ = b.getLink(b.ctx, path, false) })
+	b.runBackground(func() {
+		if _, err := b.getLink(b.ctx, reqPath, false); err == nil {
+			b.prefetchDirSiblings(reqPath)
+		}
+	})
+}
+
+// Non-blocking directory-level sibling warm: lists the parent directory at most
+// once per 10 minutes (using OpenList's cached listing), seeds sibling metadata
+// without extra /api/fs/get calls, and pre-warms at most 2 adjacent sibling links.
+func (b *Booster) prefetchDirSiblings(reqPath string) {
+	dir := path.Dir(reqPath)
+	if dir == "" || dir == "." {
+		return
+	}
+	now := time.Now()
+	b.dirPrefetchMu.Lock()
+	if b.dirPrefetched == nil {
+		b.dirPrefetched = make(map[string]time.Time)
+	}
+	if last, ok := b.dirPrefetched[dir]; ok && now.Sub(last) < 10*time.Minute {
+		b.dirPrefetchMu.Unlock()
+		return
+	}
+	if len(b.dirPrefetched) > 256 {
+		for k, t := range b.dirPrefetched {
+			if now.Sub(t) >= 10*time.Minute {
+				delete(b.dirPrefetched, k)
+			}
+		}
+	}
+	b.dirPrefetched[dir] = now
+	b.dirPrefetchMu.Unlock()
+
+	b.runBackground(func() {
+		rctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+		defer cancel()
+		var lResp listResp
+		if err := b.callOpenList(rctx, "/api/fs/list", map[string]any{"path": dir, "page": 1, "per_page": 32, "refresh": false}, &lResp); err != nil || lResp.Code != 200 || len(lResp.Data.Content) == 0 {
+			return
+		}
+		ts := time.Now()
+		var siblings []string
+		selfIdx := -1
+		b.metaCache.mu.Lock()
+		for _, item := range lResp.Data.Content {
+			if item.IsDir || item.Name == "" || item.Size <= 0 {
+				continue
+			}
+			full := path.Join(dir, item.Name)
+			if full == reqPath {
+				selfIdx = len(siblings)
+			}
+			siblings = append(siblings, full)
+			if prev, ok := b.metaCache.entries[full]; !ok || ts.After(prev.FreshUntil) {
+				if len(b.metaCache.entries) <= 512 {
+					b.metaCache.entries[full] = metaFromFields(item.Name, item.Size, false, item.Modified, item.HashInfo, ts)
+				}
+			}
+		}
+		b.metaCache.mu.Unlock()
+
+		// Warm up to 2 adjacent uncached sibling links (preferring the next entries in order).
+		var targets []string
+		addTarget := func(p string) {
+			if p == reqPath || len(targets) >= 2 {
+				return
+			}
+			b.linkCache.mu.Lock()
+			v, ok := b.linkCache.entries[p]
+			fresh := ok && time.Now().Before(v.ExpiresAt)
+			b.linkCache.mu.Unlock()
+			if !fresh {
+				targets = append(targets, p)
+			}
+		}
+		if selfIdx >= 0 {
+			for i := selfIdx + 1; i < len(siblings) && len(targets) < 2; i++ {
+				addTarget(siblings[i])
+			}
+			for i := selfIdx - 1; i >= 0 && len(targets) < 2; i-- {
+				addTarget(siblings[i])
+			}
+		} else {
+			for _, p := range siblings {
+				addTarget(p)
+			}
+		}
+		for _, p := range targets {
+			if rctx.Err() != nil {
+				return
+			}
+			_, _ = b.getLink(rctx, p, false)
+		}
+	})
 }

@@ -104,11 +104,11 @@ func defaults() Tunables {
 		H3Header:       450 * time.Millisecond,
 		AdmitMin:       4,
 		PrefixMax:      32 * MiB,
-		TCPClamp:       4 * MiB,
-		H2Stream:       4 * MiB,
-		H2Floor:        2 * MiB,
-		QUICStream:     3 * MiB,
-		QUICConn:       6 * MiB,
+		TCPClamp:       2 * MiB,
+		H2Stream:       2 * MiB,
+		H2Floor:        512 << 10,
+		QUICStream:     1536 << 10,
+		QUICConn:       3 * MiB,
 	}
 }
 

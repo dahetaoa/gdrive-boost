@@ -12,17 +12,33 @@ type schedLimits struct {
 }
 
 type interval struct {
-	span            Span
-	committed       int64
-	owner, shadow   uint64
-	retries         int
-	retryAt         time.Time
-	lastIP          string
-	business        attemptResult
-	lastFailedTrack TrackKind
-	businessTrack   TrackKind
-	businessIP      string
-	hedged, rescued bool
+	span                   Span
+	committed              int64
+	owner, shadow, shadow2 uint64
+	retries                int
+	retryAt                time.Time
+	lastIP                 string
+	business               attemptResult
+	lastFailedTrack        TrackKind
+	businessTrack          TrackKind
+	businessIP             string
+	hedged, rescued        bool
+}
+
+func (p *interval) hasShadow() bool { return p.shadow != 0 || p.shadow2 != 0 }
+func (p *interval) addShadow(id uint64) {
+	if p.shadow == 0 {
+		p.shadow = id
+	} else {
+		p.shadow2 = id
+	}
+}
+func (p *interval) clearShadow(id uint64) {
+	if p.shadow == id {
+		p.shadow, p.shadow2 = p.shadow2, 0
+	} else if p.shadow2 == id {
+		p.shadow2 = 0
+	}
 }
 
 type schedAttempt struct {
@@ -45,6 +61,7 @@ type schedAttempt struct {
 type schedLane struct {
 	probing     bool
 	openingRate float64
+	warmRate    float64 // measured primeWindow body rate (public Discovery; never sets trainedPrefix)
 	laneSpec
 	node                                  *nodeScore
 	active                                [2]*schedAttempt
@@ -200,6 +217,9 @@ func Step(st *schedState, e Event) []Effect {
 			if l.ready {
 				if e.Result.Read > 0 {
 					l.warmPrimedAt = now
+					if e.Result.BodyTime > 0 {
+						l.warmRate = float64(e.Result.Read) / e.Result.BodyTime.Seconds()
+					}
 				}
 				l.nextWarm = now.Add(Keepalive)
 				if l.Track != TrackTCPv4 && !l.probing && st.warmBytes(l) > 0 {
@@ -357,7 +377,7 @@ func (st *schedState) consume(s *schedSession, e Event, out *[]Effect) {
 }
 
 func (st *schedState) pruneParts(s *schedSession) {
-	for len(s.parts) > 0 && s.parts[0].span.Hi <= s.sent && s.parts[0].owner == 0 && s.parts[0].shadow == 0 {
+	for len(s.parts) > 0 && s.parts[0].span.Hi <= s.sent && s.parts[0].owner == 0 && !s.parts[0].hasShadow() {
 		s.parts[0] = nil
 		s.parts = s.parts[1:]
 		s.finished++
@@ -471,6 +491,7 @@ func (st *schedState) stopSession(s *schedSession, out *[]Effect) {
 	for _, p := range s.parts {
 		st.stop(st.attempts[p.owner], out)
 		st.stop(st.attempts[p.shadow], out)
+		st.stop(st.attempts[p.shadow2], out)
 	}
 }
 
@@ -500,9 +521,22 @@ func (st *schedState) header(a *schedAttempt, e Event, out *[]Effect) {
 	}
 	if p.owner == 0 {
 		st.promote(s, a, out)
+		for _, sid := range []uint64{p.shadow, p.shadow2} {
+			if other := st.attempts[sid]; other != nil && !other.canceled && (!other.preflight || p.span.Lo == 0) {
+				st.stop(other, out)
+			}
+		}
 	} else if p.owner != a.lease.ID {
 		old := st.attempts[p.owner]
 		if old != nil && old.header.IsZero() {
+			// If a partial-probe H3 racer crawled during its 64 KiB probe while
+			// TCP is still in flight, do not revoke TCP; stop the slow H3 instead.
+			if a.lease.BodyProbe > 0 && a.lease.BodyProbe < a.lease.Span.Len() && a.lane.Track != TrackTCPv4 && old.lane.Track == TrackTCPv4 {
+				if probeTime := st.now.Sub(a.started) - e.TTFB; probeTime > 0 && float64(a.lease.BodyProbe)/probeTime.Seconds() < H3Rate/2 {
+					st.stop(a, out)
+					return
+				}
+			}
 			// The current owner cannot have written without validated headers.
 			if !old.awaitingWire && old.lease.BodyProbe == 0 && !old.dialed && old.lane.node.successes == 0 && st.now.Sub(old.started) >= max(st.trackP90(old.lane.Track), old.lane.node.delay(st.tun, old.lane.ready, 90)) {
 				old.headerTimeout = true
@@ -510,6 +544,11 @@ func (st *schedState) header(a *schedAttempt, e Event, out *[]Effect) {
 			p.owner = 0
 			st.stop(old, out)
 			st.promote(s, a, out)
+			for _, sid := range []uint64{p.shadow, p.shadow2} {
+				if other := st.attempts[sid]; other != nil && !other.canceled && (!other.preflight || p.span.Lo == 0) {
+					st.stop(other, out)
+				}
+			}
 		} else if old != nil && a.preflight && a.lease.Span.Lo <= p.committed {
 			// If the original has already passed our private prefix, preserve
 			// it while it is progressing. Switching would replay its lead.
@@ -536,8 +575,10 @@ func (st *schedState) header(a *schedAttempt, e Event, out *[]Effect) {
 			old.slow = a.lane.Track == TrackTCPv4 && (old.rate > 0 && old.rate < old.lane.node.rate(st.tun)*SlowRatio || st.now.Sub(old.lastProgress) > RateSample*2)
 		}
 	} else {
-		if other := st.attempts[p.shadow]; other != nil && !other.canceled && !other.preflight {
-			st.stop(other, out)
+		for _, sid := range []uint64{p.shadow, p.shadow2} {
+			if other := st.attempts[sid]; other != nil && !other.canceled && !other.preflight {
+				st.stop(other, out)
+			}
 		}
 	}
 	s.validated = true
@@ -546,9 +587,7 @@ func (st *schedState) header(a *schedAttempt, e Event, out *[]Effect) {
 func (st *schedState) promote(s *schedSession, a *schedAttempt, out *[]Effect) {
 	p := a.part
 	p.owner = a.lease.ID
-	if p.shadow == a.lease.ID {
-		p.shadow = 0
-	}
+	p.clearShadow(a.lease.ID)
 	skip := p.committed - a.lease.Span.Lo
 	if a.preflight {
 		s.takeovers++
@@ -613,9 +652,7 @@ func (st *schedState) finishAttempt(a *schedAttempt, e Event, out *[]Effect) {
 	if wasOwner {
 		p.owner = 0
 	}
-	if p.shadow == a.lease.ID {
-		p.shadow = 0
-	}
+	p.clearShadow(a.lease.ID)
 	if r.Kind == resultIntegrity || r.Kind == resultLocal {
 		status := 502
 		if r.Kind == resultLocal {
@@ -626,6 +663,7 @@ func (st *schedState) finishAttempt(a *schedAttempt, e Event, out *[]Effect) {
 	st.observeLane(a, r)
 	if r.Connection {
 		l.openingRate = 0
+		l.warmRate = 0
 		l.lastBody = time.Time{}
 		l.warmPrimedAt = time.Time{}
 	}
@@ -672,17 +710,26 @@ func (st *schedState) finishAttempt(a *schedAttempt, e Event, out *[]Effect) {
 	}
 	if p.committed >= p.span.Hi {
 		st.stop(st.attempts[p.shadow], out)
+		st.stop(st.attempts[p.shadow2], out)
 		return
 	}
-	other := st.attempts[p.shadow]
-	if wasOwner && other != nil && !other.canceled && !other.header.IsZero() {
-		st.promote(s, other, out)
-		return
+	if wasOwner {
+		for _, sid := range []uint64{p.shadow, p.shadow2} {
+			if other := st.attempts[sid]; other != nil && !other.canceled && !other.header.IsZero() {
+				st.promote(s, other, out)
+				if p.span.Lo == 0 {
+					for _, rem := range []uint64{p.shadow, p.shadow2} {
+						st.stop(st.attempts[rem], out)
+					}
+				}
+				return
+			}
+		}
 	}
-	if a.lease.Hedge && p.owner != 0 && p.shadow == 0 {
+	if a.lease.Hedge && p.owner != 0 && !p.hasShadow() {
 		p.hedged = false
 	}
-	if p.owner == 0 && p.shadow == 0 {
+	if p.owner == 0 && !p.hasShadow() {
 		p.lastIP = l.IP
 		if r.Kind == resultTransport || a.phaseTimeout {
 			p.lastFailedTrack = l.Track

@@ -15,7 +15,7 @@ EnvironmentFile=/etc/gdrive-boost/openlist.env
 StateDirectory=gdrive-boost
 # Opening-tail experiment: change only -opening-tail-delay to 150ms.
 # H3 body warming lasts 300 seconds after the last download (0 off, -1 always).
-Environment="GOMEMLIMIT=512MiB"
+Environment="GOMEMLIMIT=128MiB"
 Environment="GOGC=100"
 ExecStart=/usr/local/bin/gdrive-boost -listen :5249 -openlist-api http://127.0.0.1:5244 -req-rate 20 -req-burst 150 -h3-warm-kib 512 -h3-warm-seconds 300 -opening-tail-delay 0 -node-memory /var/lib/gdrive-boost/node-memory.json
 Restart=always
