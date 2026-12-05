@@ -21,15 +21,11 @@ type osProcMetrics struct {
 	VmRSSKiB       int64
 	VmHWMKiB       int64
 	RssAnonKiB     int64
-	RssFileKiB     int64
 	RssShmemKiB    int64
 	Threads        int64
 	DiskReadBytes  int64
 	DiskWriteBytes int64
-	SysReadBytes   int64
-	SysWriteBytes  int64
 	OpenFDs        int
-	HasIO          bool
 }
 
 func readOSProcMetrics() osProcMetrics {
@@ -65,8 +61,6 @@ func readOSProcMetrics() osProcMetrics {
 				m.VmHWMKiB = parseProcLeadingInt(val)
 			case "RssAnon":
 				m.RssAnonKiB = parseProcLeadingInt(val)
-			case "RssFile":
-				m.RssFileKiB = parseProcLeadingInt(val)
 			case "RssShmem":
 				m.RssShmemKiB = parseProcLeadingInt(val)
 			case "Threads":
@@ -75,7 +69,6 @@ func readOSProcMetrics() osProcMetrics {
 		}
 	}
 	if raw, err := os.ReadFile("/proc/self/io"); err == nil {
-		m.HasIO = true
 		for len(raw) > 0 {
 			var line []byte
 			if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
@@ -90,10 +83,6 @@ func readOSProcMetrics() osProcMetrics {
 			key := line[:colon]
 			val := bytes.TrimSpace(line[colon+1:])
 			switch string(key) {
-			case "rchar":
-				m.SysReadBytes = parseProcLeadingInt(val)
-			case "wchar":
-				m.SysWriteBytes = parseProcLeadingInt(val)
 			case "read_bytes":
 				m.DiskReadBytes = parseProcLeadingInt(val)
 			case "write_bytes":

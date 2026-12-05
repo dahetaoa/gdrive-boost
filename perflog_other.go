@@ -13,15 +13,11 @@ type osProcMetrics struct {
 	VmRSSKiB       int64
 	VmHWMKiB       int64
 	RssAnonKiB     int64
-	RssFileKiB     int64
 	RssShmemKiB    int64
 	Threads        int64
 	DiskReadBytes  int64
 	DiskWriteBytes int64
-	SysReadBytes   int64
-	SysWriteBytes  int64
 	OpenFDs        int
-	HasIO          bool
 }
 
 func readOSProcMetrics() osProcMetrics {

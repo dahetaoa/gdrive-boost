@@ -33,6 +33,7 @@ const (
 
 type PerfLogConfig struct {
 	Enabled     bool
+	CrefMiBs    float64
 	Dir         string
 	Interval    time.Duration
 	Stdout      bool
@@ -42,7 +43,7 @@ type PerfLogConfig struct {
 	KeepRecent  int
 }
 
-func normalizePerfLogConfig(cfg PerfLogConfig, fallbackDir string) PerfLogConfig {
+func normalizePerfLogConfig(cfg PerfLogConfig) PerfLogConfig {
 	if cfg.Interval <= 0 {
 		cfg.Interval = defaultPerfInterval
 	}
@@ -65,19 +66,8 @@ func normalizePerfLogConfig(cfg PerfLogConfig, fallbackDir string) PerfLogConfig
 	}
 	if cfg.Dir != "" {
 		if err := os.MkdirAll(cfg.Dir, 0755); err != nil {
-			if fallbackDir != "" {
-				fb := filepath.Join(fallbackDir, "perf-logs")
-				if fbErr := os.MkdirAll(fb, 0755); fbErr == nil {
-					log.Printf("[perflog] cannot create %s (%v), falling back to %s", cfg.Dir, err, fb)
-					cfg.Dir = fb
-				} else {
-					log.Printf("[perflog] cannot create %s (%v), disabling file persistence", cfg.Dir, err)
-					cfg.Dir = ""
-				}
-			} else {
-				log.Printf("[perflog] cannot create %s (%v), disabling file persistence", cfg.Dir, err)
-				cfg.Dir = ""
-			}
+			log.Printf("[perflog] cannot create %s (%v), disabling file persistence", cfg.Dir, err)
+			cfg.Dir = ""
 		}
 	}
 	return cfg
@@ -87,11 +77,9 @@ type procSnapshot struct {
 	at        time.Time
 	os        osProcMetrics
 	heapInuse uint64
-	heapStack uint64
 	heapLive  uint64
 	goSys     uint64
 	allocByte uint64
-	allocObj  uint64
 	gcCycles  uint64
 	gcCPUS    float64
 	gcAssistS float64
@@ -104,10 +92,8 @@ type procSnapshot struct {
 
 var rtMetricNames = []string{
 	"/memory/classes/heap/objects:bytes",
-	"/memory/classes/heap/stacks:bytes",
 	"/memory/classes/total:bytes",
 	"/gc/heap/allocs:bytes",
-	"/gc/heap/allocs:objects",
 	"/gc/heap/live:bytes",
 	"/gc/cycles/total:gc-cycles",
 	"/cpu/classes/gc/total:cpu-seconds",
@@ -142,19 +128,17 @@ func captureProcSnapshot() procSnapshot {
 		return 0
 	}
 	snap.heapInuse = getU64(0)
-	snap.heapStack = getU64(1)
-	snap.goSys = getU64(2)
-	snap.allocByte = getU64(3)
-	snap.allocObj = getU64(4)
-	snap.heapLive = getU64(5)
-	snap.gcCycles = getU64(6)
-	snap.gcCPUS = getF64(7)
-	snap.gcAssistS = getF64(8)
-	snap.gcPauseS = getF64(9)
-	snap.gorout = getU64(10)
-	snap.runnable = getU64(11)
-	snap.threads = getU64(12)
-	snap.mutexWait = getF64(13)
+	snap.goSys = getU64(1)
+	snap.allocByte = getU64(2)
+	snap.heapLive = getU64(3)
+	snap.gcCycles = getU64(4)
+	snap.gcCPUS = getF64(5)
+	snap.gcAssistS = getF64(6)
+	snap.gcPauseS = getF64(7)
+	snap.gorout = getU64(8)
+	snap.runnable = getU64(9)
+	snap.threads = getU64(10)
+	snap.mutexWait = getF64(11)
 	if snap.gorout == 0 {
 		snap.gorout = uint64(runtime.NumGoroutine())
 	}
@@ -165,17 +149,11 @@ type PerfConfigSnapshot struct {
 	WindowMiB      int64 `json:"window_mib"`
 	ResidentCapMiB int64 `json:"resident_cap_mib"`
 	GlobalResMiB   int64 `json:"global_resident_cap_mib"`
-	PrefixMiB      int64 `json:"prefix_mib"`
-	CruiseMiB      int64 `json:"cruise_mib"`
 	MaxSlots       int   `json:"max_slots"`
 	SpecSlots      int   `json:"spec_slots"`
 	TCPWorkers     int   `json:"tcp_workers"`
 	H3v4Workers    int   `json:"h3v4_workers"`
 	H3v6Workers    int   `json:"h3v6_workers"`
-	TCPCoalesceMax int   `json:"tcp_coalesce_max"`
-	H3CruiseCap    int   `json:"h3_cruise_cap"`
-	RaceHead       int   `json:"race_head"`
-	RcvBufKiB      int   `json:"rcvbuf_kib"`
 	GOMAXPROCS     int   `json:"gomaxprocs"`
 }
 
@@ -185,13 +163,6 @@ type PerfPoolTrackCount struct {
 	Quarantined int `json:"quarantined"`
 	HalfOpen    int `json:"half_open"`
 	Total       int `json:"total"`
-}
-
-type PerfWorkersSpawned struct {
-	Total int `json:"total"`
-	TCP4  int `json:"tcp4"`
-	H3v4  int `json:"h3v4"`
-	H3v6  int `json:"h3v6"`
 }
 
 type PerfRequestInfo struct {
@@ -212,7 +183,6 @@ type PerfRequestInfo struct {
 	LinkMs         float64
 	LinkCacheHit   bool
 	MetaLinkMs     float64
-	RespHeaderMs   float64
 	StartTime      time.Time
 	StartProc      procSnapshot
 }
@@ -228,12 +198,17 @@ type PerfLatencies struct {
 	FirstUpHeaderMs float64 `json:"first_upstream_header_ms"`
 	FirstUpBodyMs   float64 `json:"first_upstream_body_ms"`
 	FirstDownBodyMs float64 `json:"first_downstream_body_ms"`
-	HandoffGapMs    float64 `json:"handoff_gap_ms"`
 	MaxWriterGapMs  float64 `json:"max_writer_gap_ms"`
 }
 
 // PerfSample captures a complete 1-second (or configured interval) performance & throughput slice.
 type PerfSample struct {
+	LogicalMiB      float64 `json:"logical_span_mib"`
+	PermitMiB       float64 `json:"read_permit_mib"`
+	BackedMiB       float64 `json:"backed_mib"`
+	GlobalBackedMiB float64 `json:"global_backed_mib"`
+	OutOfOrderMiB   float64 `json:"out_of_order_mib"`
+
 	Sec         int     `json:"sec"`
 	ElapsedS    float64 `json:"elapsed_s"`
 	DtS         float64 `json:"dt_s"`
@@ -277,11 +252,9 @@ type PerfSample struct {
 	WindowMiB           float64 `json:"window_mib"`
 	ResidentMiB         float64 `json:"resident_mib"`
 	GlobalResidentMiB   float64 `json:"global_resident_mib"`
-	ActiveDirectChunks  int64   `json:"active_direct_chunks"`
 	ActiveTCPWorkers    int     `json:"active_tcp_workers"`
-	TCPTarget           int     `json:"tcp_target"`
+	Target              int     `json:"target"`
 	ActiveH3Workers     int     `json:"active_h3_workers"`
-	H3Target            int     `json:"h3_target"`
 	H3AssistOpen        bool    `json:"h3_assist_open"`
 	ActiveAttempts      int     `json:"active_attempts"`
 	GlobalSlotsUsed     int     `json:"global_slots_used"`
@@ -291,15 +264,10 @@ type PerfSample struct {
 	WriterWaitMs        float64 `json:"writer_wait_ms"`
 	WriterWriteMs       float64 `json:"writer_write_ms"`
 	MaxGapMs            float64 `json:"max_gap_ms"`
-	QuotaWaitMs         float64 `json:"quota_wait_ms"`
-	DeltaWindowBlocked  int64   `json:"delta_window_blocked"`
 	DeltaRescues        int64   `json:"delta_rescues"`
 	DeltaSplits         int64   `json:"delta_splits"`
-	DeltaSteals         int64   `json:"delta_steals"`
 	DeltaAttempts       int64   `json:"delta_attempts"`
 	DeltaFailures       int64   `json:"delta_failures"`
-	DeltaTimeouts       int64   `json:"delta_timeouts"`
-	DeltaSlowKills      int64   `json:"delta_slow_kills"`
 
 	// System & Go runtime overhead
 	CPUPct             float64 `json:"cpu_pct"`
@@ -339,14 +307,10 @@ type PerfEvent struct {
 type AttemptOutcome string
 
 const (
-	OutcomeOK           AttemptOutcome = "ok"
-	OutcomeTimeoutHdr   AttemptOutcome = "timeout_hdr"
-	OutcomeTimeoutStall AttemptOutcome = "timeout_stall"
-	OutcomeSlowKill     AttemptOutcome = "slow_kill"
-	OutcomeStolen       AttemptOutcome = "stolen"
-	OutcomeCanceled     AttemptOutcome = "canceled"
-	OutcomeUpstreamErr  AttemptOutcome = "upstream_err"
-	OutcomeError        AttemptOutcome = "error"
+	OutcomeOK          AttemptOutcome = "ok"
+	OutcomeCanceled    AttemptOutcome = "canceled"
+	OutcomeUpstreamErr AttemptOutcome = "upstream_err"
+	OutcomeError       AttemptOutcome = "error"
 )
 
 type AttemptRecord struct {
@@ -361,26 +325,21 @@ type AttemptRecord struct {
 	HTTPStatus    int
 	IsSpeculative bool
 	IsRetry       bool
-	IsSplit       bool
 }
 
 type trackAgg struct {
-	attempts     int64
-	succeeded    int64
-	failed       int64
-	timeoutHdr   int64
-	timeoutStall int64
-	slowKilled   int64
-	stolen       int64
-	canceled     int64
-	reused       int64
-	bytesRead    int64
-	bodyBytesOK  int64
-	bodyDurOKS   float64
-	ttfbSumMs    float64
-	ttfbCount    int64
-	ttfbMaxMs    float64
-	ttfbSamples  []float64
+	attempts    int64
+	succeeded   int64
+	failed      int64
+	canceled    int64
+	reused      int64
+	bytesRead   int64
+	bodyBytesOK int64
+	bodyDurOKS  float64
+	ttfbSumMs   float64
+	ttfbCount   int64
+	ttfbMaxMs   float64
+	ttfbSamples []float64
 }
 
 type epAgg struct {
@@ -389,8 +348,6 @@ type epAgg struct {
 	attempts    int64
 	succeeded   int64
 	failed      int64
-	timeouts    int64
-	slowKilled  int64
 	reused      int64
 	bytesRead   int64
 	bodyBytesOK int64
@@ -404,16 +361,13 @@ type PerfTrackSummary struct {
 	Attempts     int64     `json:"attempts"`
 	Succeeded    int64     `json:"succeeded"`
 	Failed       int64     `json:"failed"`
-	TimeoutHdr   int64     `json:"timeout_hdr"`
-	TimeoutStall int64     `json:"timeout_stall"`
-	SlowKilled   int64     `json:"slow_killed"`
-	Stolen       int64     `json:"stolen"`
 	Canceled     int64     `json:"canceled"`
 	ReusedConns  int64     `json:"reused_conns"`
 	ReusedPct    float64   `json:"reused_pct"`
 	BytesReadMiB float64   `json:"bytes_read_mib"`
 	AvgTTFBms    float64   `json:"avg_ttfb_ms"`
 	P50TTFBms    float64   `json:"p50_ttfb_ms"`
+	P90TTFBms    float64   `json:"p90_ttfb_ms"`
 	P95TTFBms    float64   `json:"p95_ttfb_ms"`
 	MaxTTFBms    float64   `json:"max_ttfb_ms"`
 	AvgBodyMiBs  float64   `json:"avg_body_mib_s"`
@@ -425,8 +379,6 @@ type PerfEndpointSummary struct {
 	Attempts     int64         `json:"attempts"`
 	Succeeded    int64         `json:"succeeded"`
 	Failed       int64         `json:"failed"`
-	Timeouts     int64         `json:"timeouts"`
-	SlowKilled   int64         `json:"slow_killed"`
 	ReusedConns  int64         `json:"reused_conns"`
 	BytesReadMiB float64       `json:"bytes_read_mib"`
 	AvgTTFBms    float64       `json:"avg_ttfb_ms"`
@@ -445,40 +397,26 @@ type PerfSpeedSummary struct {
 	SpeedCV         float64            `json:"speed_cv"`
 	ZeroSpeedSecs   int                `json:"zero_speed_secs"`
 	MaxWriterGapMs  float64            `json:"max_writer_gap_ms"`
-	HandoffGapMs    float64            `json:"handoff_gap_ms"`
+	Throughput100ms perfThroughput     `json:"throughput_100ms"`
 	RampMilestonesS map[string]float64 `json:"ramp_milestones_s,omitempty"`
 }
 
 type PerfSchedulerSummary struct {
+	Hedges    int64 `json:"hedges"`
+	Takeovers int64 `json:"takeovers"`
+	Drained   int64 `json:"drain_kept_connections"`
+
 	TotalAttempts          int64   `json:"total_attempts"`
 	SucceededAttempts      int64   `json:"succeeded_attempts"`
 	FailedAttempts         int64   `json:"failed_attempts"`
 	ReusedConns            int64   `json:"reused_conns"`
 	ReusedConnPct          float64 `json:"reused_conn_pct"`
 	RescuesLaunched        int64   `json:"rescues_launched"`
-	HeadBackstops          int64   `json:"head_backstops"`
-	HeadRaces              int64   `json:"head_races"`
-	TCPHedges              int64   `json:"tcp_hedges"`
 	SplitSuffixes          int64   `json:"split_suffixes"`
-	TrailingSteals         int64   `json:"trailing_steals"`
-	HdrRescues             int64   `json:"hdr_rescues"`
-	StallRescues           int64   `json:"stall_rescues"`
-	SlowRescues            int64   `json:"slow_rescues"`
-	TimeoutHdr             int64   `json:"timeout_hdr"`
-	TimeoutStall           int64   `json:"timeout_stall"`
-	SlowKills              int64   `json:"slow_kills"`
-	StolenStreams          int64   `json:"stolen_streams"`
-	ECMPEvictions          int64   `json:"ecmp_evictions"`
 	AuthRefreshes          int64   `json:"auth_refreshes"`
 	Upstream429_5xx        int64   `json:"upstream_429_5xx"`
 	Upstream403Rate        int64   `json:"upstream_403_ratelimit"`
-	WindowBlockedCount     int64   `json:"window_blocked_count"`
-	QuotaWaitCount         int64   `json:"quota_wait_count"`
-	TotalQuotaWaitMs       float64 `json:"total_quota_wait_ms"`
 	MemfdChunks            int64   `json:"memfd_chunks"`
-	DirectChunks           int64   `json:"direct_chunks"`
-	MemfdMiB               float64 `json:"memfd_mib"`
-	DirectMiB              float64 `json:"direct_mib"`
 	SendfileMiB            float64 `json:"sendfile_mib"`
 	BufferedWriteMiB       float64 `json:"buffered_write_mib"`
 	PeakAheadMiB           float64 `json:"peak_ahead_mib"`
@@ -550,8 +488,6 @@ type PerfDownloadReport struct {
 	H3v6MiB               float64                       `json:"h3v6_mib"`
 	TCP4MiB               float64                       `json:"tcp4_mib"`
 	ChunksTotal           int                           `json:"chunks_total"`
-	PrefixStartIdx        int                           `json:"prefix_start_idx"`
-	WorkersSpawned        PerfWorkersSpawned            `json:"workers_spawned"`
 	Config                PerfConfigSnapshot            `json:"config"`
 	PoolStart             map[string]PerfPoolTrackCount `json:"pool_start,omitempty"`
 	Latencies             PerfLatencies                 `json:"latencies"`
@@ -590,15 +526,11 @@ type perfStartRecord struct {
 	RangeEnd         int64                         `json:"range_end"`
 	FileTotalBytes   int64                         `json:"file_total_bytes"`
 	RequestedMiB     float64                       `json:"requested_mib"`
-	ChunksTotal      int                           `json:"chunks_total"`
-	PrefixStartIdx   int                           `json:"prefix_start_idx"`
-	WorkersSpawned   PerfWorkersSpawned            `json:"workers_spawned"`
 	MetaMs           float64                       `json:"meta_ms"`
 	MetaCacheHit     bool                          `json:"meta_cache_hit"`
 	LinkMs           float64                       `json:"link_ms"`
 	LinkCacheHit     bool                          `json:"link_cache_hit"`
 	MetaLinkMs       float64                       `json:"meta_link_ms"`
-	RespHeaderMs     float64                       `json:"resp_header_ms"`
 	Config           PerfConfigSnapshot            `json:"config"`
 	PoolStart        map[string]PerfPoolTrackCount `json:"pool_start,omitempty"`
 	SampleIntervalMs int64                         `json:"sample_interval_ms"`
@@ -645,8 +577,8 @@ type PerfLogger struct {
 	currentFile  atomic.Value // string
 }
 
-func newPerfLogger(cfg PerfLogConfig, fallbackDir string) *PerfLogger {
-	cfg = normalizePerfLogConfig(cfg, fallbackDir)
+func newPerfLogger(cfg PerfLogConfig) *PerfLogger {
+	cfg = normalizePerfLogConfig(cfg)
 	pl := &PerfLogger{
 		cfg:    cfg,
 		active: make(map[string]*PerfSession),
@@ -977,47 +909,27 @@ type PerfSession struct {
 	req    PerfRequestInfo
 	cfg    PerfConfigSnapshot
 	pool0  map[string]PerfPoolTrackCount
-	wrks   PerfWorkersSpawned
-	chunks int
-	pIdx   int
 
 	// Hot-path lock-free atomic counters (zero allocations)
 	firstDispatchNs    atomic.Int64
 	firstDownNs        atomic.Int64
-	quotaWaitCnt       atomic.Int64
-	quotaWaitNs        atomic.Int64
-	writerWaitCnt      atomic.Int64
 	writerWaitNs       atomic.Int64
 	writerWriteNs      atomic.Int64
 	sendfileBytes      atomic.Int64
 	bufferedWriteBytes atomic.Int64
 	secMaxGapNs        atomic.Int64
 	maxGapNs           atomic.Int64
-	activeDirectChunks atomic.Int64
 	memfdChunks        atomic.Int64
-	directChunks       atomic.Int64
-	memfdBytes         atomic.Int64
-	directBytes        atomic.Int64
 
-	headBackstops   atomic.Int64
-	headRaces       atomic.Int64
-	tcpHedges       atomic.Int64
-	splitSuffixes   atomic.Int64
-	trailingSteals  atomic.Int64
-	hdrRescues      atomic.Int64
-	stallRescues    atomic.Int64
-	slowRescues     atomic.Int64
-	ecmpEvictions   atomic.Int64
 	authRefreshes   atomic.Int64
 	upstream429_5xx atomic.Int64
 	upstream403Rate atomic.Int64
 	failedAttempts  atomic.Int64
-	timeoutAttempts atomic.Int64
-	slowKillCnt     atomic.Int64
 	nextMilestone   atomic.Int32
 
 	// Cold-path mutex-protected structured state
 	mu                    sync.Mutex
+	buckets               throughputBuckets
 	milestones            map[string]float64
 	trackAggs             map[TrackKind]*trackAgg
 	epAggs                map[string]*epAgg
@@ -1038,15 +950,10 @@ type PerfSession struct {
 	prevSpecBytes  int64
 	prevRetryBytes int64
 	prevDupBytes   int64
-	prevWinBlk     int64
 	prevRescues    int64
 	prevSplits     int64
-	prevSteals     int64
 	prevAttempts   int64
 	prevFailures   int64
-	prevTimeouts   int64
-	prevSlowKills  int64
-	prevQuotaNs    int64
 	prevWrWaitNs   int64
 	prevWrWriteNs  int64
 	peakCPUPct     float64
@@ -1068,17 +975,11 @@ func snapshotBoosterConfig(cfg Config) PerfConfigSnapshot {
 		WindowMiB:      cfg.WindowBytes / 1048576,
 		ResidentCapMiB: cfg.ResidentBytes / 1048576,
 		GlobalResMiB:   cfg.GlobalResCap / 1048576,
-		PrefixMiB:      cfg.PrefixBytes / 1048576,
-		CruiseMiB:      cfg.CruiseBytes / 1048576,
 		MaxSlots:       cfg.MaxSlots,
 		SpecSlots:      cfg.SpecSlots,
 		TCPWorkers:     cfg.TCPWorkers,
 		H3v4Workers:    cfg.H3v4Workers,
 		H3v6Workers:    cfg.H3v6Workers,
-		TCPCoalesceMax: cfg.TCPCoalesceMax,
-		H3CruiseCap:    cfg.H3CruiseCap,
-		RaceHead:       cfg.RaceHead,
-		RcvBufKiB:      cfg.RcvBufBytes / 1024,
 		GOMAXPROCS:     runtime.GOMAXPROCS(0),
 	}
 }
@@ -1087,20 +988,19 @@ func snapshotPoolCounts(b *Booster) map[string]PerfPoolTrackCount {
 	if b == nil {
 		return nil
 	}
-	now := time.Now()
+	view := b.sched.statsView.Load()
 	out := make(map[string]PerfPoolTrackCount, 3)
-	for _, k := range []TrackKind{TrackTCPv4, TrackH3v4, TrackH3v6} {
-		tp := b.tracks[k]
-		if tp == nil {
-			continue
-		}
+	if view == nil {
+		return out
+	}
+	for track, rows := range *view {
 		var c PerfPoolTrackCount
-		for _, ep := range tp.allEndpoints() {
+		for _, ep := range rows {
 			c.Total++
-			switch ep.snapshot(now).state {
+			switch ep.State {
 			case StateHealthy:
 				c.Healthy++
-			case StateCandidate:
+			case StateCandidate, StateDegraded:
 				c.Candidate++
 			case StateQuarantined:
 				c.Quarantined++
@@ -1108,12 +1008,13 @@ func snapshotPoolCounts(b *Booster) map[string]PerfPoolTrackCount {
 				c.HalfOpen++
 			}
 		}
-		out[string(k)] = c
+		out[track] = c
 	}
+
 	return out
 }
 
-func newPerfSession(logger *PerfLogger, ds *downloadSession, req PerfRequestInfo, roster []TrackKind) *PerfSession {
+func newPerfSession(logger *PerfLogger, ds *downloadSession, req PerfRequestInfo) *PerfSession {
 	if logger == nil || !logger.cfg.Enabled {
 		return nil
 	}
@@ -1123,27 +1024,12 @@ func newPerfSession(logger *PerfLogger, ds *downloadSession, req PerfRequestInfo
 	if req.StartProc.at.IsZero() {
 		req.StartProc = captureProcSnapshot()
 	}
-	var wrks PerfWorkersSpawned
-	wrks.Total = len(roster)
-	for _, tr := range roster {
-		switch tr {
-		case TrackTCPv4:
-			wrks.TCP4++
-		case TrackH3v4:
-			wrks.H3v4++
-		case TrackH3v6:
-			wrks.H3v6++
-		}
-	}
 	ps := &PerfSession{
 		logger:        logger,
 		ds:            ds,
 		req:           req,
 		cfg:           snapshotBoosterConfig(ds.b.cfg),
 		pool0:         snapshotPoolCounts(ds.b),
-		wrks:          wrks,
-		chunks:        len(ds.slots),
-		pIdx:          ds.prefixStartIdx,
 		milestones:    make(map[string]float64, len(rampMilestones)),
 		trackAggs:     make(map[TrackKind]*trackAgg, 3),
 		epAggs:        make(map[string]*epAgg, 32),
@@ -1159,8 +1045,7 @@ func newPerfSession(logger *PerfLogger, ds *downloadSession, req PerfRequestInfo
 		samplerDone:   make(chan struct{}),
 	}
 	// Skip milestones larger than the requested byte length right away? No, check in RecordWriterWrite.
-	ps.RecordEvent("start", fmt.Sprintf("req=%.2fMiB chunks=%d workers=%d(T:%d/H4:%d/H6:%d) meta_link=%.1fms",
-		float64(req.RequestedBytes)/1048576.0, ps.chunks, wrks.Total, wrks.TCP4, wrks.H3v4, wrks.H3v6, req.MetaLinkMs))
+	ps.RecordEvent("start", fmt.Sprintf("requested=%.2fMiB meta_link=%.1fms", float64(req.RequestedBytes)/MiB, req.MetaLinkMs))
 
 	logger.registerActive(ps)
 	logger.enqueueJSONL(perfLogEnvelope{
@@ -1181,15 +1066,11 @@ func newPerfSession(logger *PerfLogger, ds *downloadSession, req PerfRequestInfo
 			RangeEnd:         req.RangeEnd,
 			FileTotalBytes:   req.FileTotalBytes,
 			RequestedMiB:     round2(float64(req.RequestedBytes) / 1048576.0),
-			ChunksTotal:      ps.chunks,
-			PrefixStartIdx:   ps.pIdx,
-			WorkersSpawned:   wrks,
 			MetaMs:           round1(req.MetaMs),
 			MetaCacheHit:     req.MetaCacheHit,
 			LinkMs:           round1(req.LinkMs),
 			LinkCacheHit:     req.LinkCacheHit,
 			MetaLinkMs:       round1(req.MetaLinkMs),
-			RespHeaderMs:     round1(req.RespHeaderMs),
 			Config:           ps.cfg,
 			PoolStart:        ps.pool0,
 			SampleIntervalMs: logger.cfg.Interval.Milliseconds(),
@@ -1235,6 +1116,7 @@ func (ps *PerfSession) samplerLoop() {
 func (ps *PerfSession) collectSample(isFinal bool) PerfSample {
 	proc := captureProcSnapshot()
 	ds := ps.ds
+	snap := ds.view()
 	now := proc.at
 
 	dt := now.Sub(ps.prevProc.at).Seconds()
@@ -1246,61 +1128,30 @@ func (ps *PerfSession) collectSample(isFinal bool) PerfSample {
 	// Read lock-free download counters
 	delivered := ds.sentBytes.Load()
 	upRead := ds.upstreamReadBytes.Load()
-	uniq := ds.uniqueCommitted.Load()
+	uniq := snap.Unique
 	tcpB := ds.tcpCommittedBytes.Load()
 	h3v4B := ds.h3v4BodyBytes.Load()
 	h3v6B := ds.h3v6BodyBytes.Load()
 	specB := ds.speculativeBytes.Load()
 	retryB := ds.retryBytes.Load()
 	dupB := ds.discardedDupBytes.Load()
-	winBlk := ds.windowBlockedCnt.Load()
-	rescues := ds.rescuesLaunchedCnt.Load()
-	splits := ps.splitSuffixes.Load()
-	steals := ps.trailingSteals.Load()
-	attempts := ds.totalAttemptsCnt.Load()
+	rescues := snap.Hedges + snap.Splits + snap.Takeovers
+	splits := snap.Splits
+	attempts := snap.Attempts
 	failures := ps.failedAttempts.Load()
-	timeouts := ps.timeoutAttempts.Load()
-	slowKills := ps.slowKillCnt.Load()
-	quotaNs := ps.quotaWaitNs.Load()
 	wrWaitNs := ps.writerWaitNs.Load()
 	wrWriteNs := ps.writerWriteNs.Load()
 	secGapNs := ps.secMaxGapNs.Swap(0)
-	resUsed := ds.resUsed.Load()
-	winBytes := ds.currentWindowBytes()
-	readerIdx := int(ds.readerIdx.Load())
-	wrWaiting := ds.writerWaitingCur.Load()
-	wrBP := ds.writerBackpressured.Load()
-	activeDirect := ps.activeDirectChunks.Load()
-
-	var globalRes int64
-	if ds.b != nil && ds.b.resPool != nil {
-		ds.b.resPool.mu.Lock()
-		globalRes = ds.b.resPool.used
-		ds.b.resPool.mu.Unlock()
-	}
-
-	// Brief scheduler state read (once per second)
-	ds.schedMu.Lock()
-	actTCPW := ds.activeTCPWorkers
-	tcpTgt := ds.tcpTarget
-	actH3 := ds.activeH3
-	h3Tgt := ds.h3Target
-	h3Assist := ds.h3AssistOpen
-	unfinished := ds.unfinishedCount
-	contigReady := ds.contiguousReadyBytesLocked(readerIdx, delivered)
-	ds.schedMu.Unlock()
-
-	ds.attMu.Lock()
-	actAtt := len(ds.attempts)
-	ds.attMu.Unlock()
-
-	var globalSlotsUsed, specSlotsUsed int
-	var activeDLs int64
-	if ds.b != nil {
-		globalSlotsUsed = len(ds.b.globalSlots)
-		specSlotsUsed = len(ds.b.specSlots)
-		activeDLs = ds.b.activeDLs.Load()
-	}
+	resUsed, winBytes := snap.Resident, snap.Window
+	readerIdx := snap.Finished
+	wrWaiting, wrBP := snap.Waiting, snap.Backpressured
+	globalRes := snap.GlobalResident
+	actTCPW, actH3 := snap.ActiveTCP, snap.ActiveH3
+	h3Assist := actH3 > 0
+	unfinished := max(0, snap.Chunks-snap.Finished)
+	contigReady := max(0, snap.Ready-delivered)
+	actAtt, globalSlotsUsed, specSlotsUsed := snap.Active, snap.Slots, snap.Specs
+	activeDLs := ds.b.activeDLs.Load()
 
 	// Deltas since previous sample
 	dDeliv := max(int64(0), delivered-ps.prevDelivered)
@@ -1312,15 +1163,10 @@ func (ps *PerfSession) collectSample(isFinal bool) PerfSample {
 	dSpec := max(int64(0), specB-ps.prevSpecBytes)
 	dRetry := max(int64(0), retryB-ps.prevRetryBytes)
 	dDup := max(int64(0), dupB-ps.prevDupBytes)
-	dWinBlk := max(int64(0), winBlk-ps.prevWinBlk)
 	dResc := max(int64(0), rescues-ps.prevRescues)
 	dSplits := max(int64(0), splits-ps.prevSplits)
-	dSteals := max(int64(0), steals-ps.prevSteals)
 	dAtt := max(int64(0), attempts-ps.prevAttempts)
 	dFail := max(int64(0), failures-ps.prevFailures)
-	dTO := max(int64(0), timeouts-ps.prevTimeouts)
-	dSlowK := max(int64(0), slowKills-ps.prevSlowKills)
-	dQuotaNs := max(int64(0), quotaNs-ps.prevQuotaNs)
 	dWrWaitNs := max(int64(0), wrWaitNs-ps.prevWrWaitNs)
 	dWrWriteNs := max(int64(0), wrWriteNs-ps.prevWrWriteNs)
 
@@ -1361,15 +1207,10 @@ func (ps *PerfSession) collectSample(isFinal bool) PerfSample {
 	ps.prevSpecBytes = specB
 	ps.prevRetryBytes = retryB
 	ps.prevDupBytes = dupB
-	ps.prevWinBlk = winBlk
 	ps.prevRescues = rescues
 	ps.prevSplits = splits
-	ps.prevSteals = steals
 	ps.prevAttempts = attempts
 	ps.prevFailures = failures
-	ps.prevTimeouts = timeouts
-	ps.prevSlowKills = slowKills
-	ps.prevQuotaNs = quotaNs
 	ps.prevWrWaitNs = wrWaitNs
 	ps.prevWrWriteNs = wrWriteNs
 
@@ -1417,6 +1258,7 @@ func (ps *PerfSession) collectSample(isFinal bool) PerfSample {
 		ps.backpressureSecs++
 	}
 	sample := PerfSample{
+		LogicalMiB: round2(float64(snap.Logical) / MiB), PermitMiB: round2(float64(snap.Permit) / MiB), BackedMiB: round2(float64(snap.Backed) / MiB), GlobalBackedMiB: round2(float64(snap.GlobalBacked) / MiB), OutOfOrderMiB: round2(float64(snap.OutOfOrder) / MiB),
 		Sec:                 secIdx,
 		ElapsedS:            round3(elapsed),
 		DtS:                 round3(dt),
@@ -1445,18 +1287,16 @@ func (ps *PerfSession) collectSample(isFinal bool) PerfSample {
 		DeltaRetryKiB:       round1(float64(dRetry) / 1024.0),
 		DeltaDupKiB:         round1(float64(dDup) / 1024.0),
 		ReaderIdx:           readerIdx,
-		ChunksDone:          max(0, ps.chunks-unfinished),
+		ChunksDone:          snap.Finished,
 		ChunksUnfinished:    unfinished,
 		AheadMiB:            round2(float64(max(int64(0), uniq-delivered)) / 1048576.0),
 		ContiguousReadyMiB:  round2(float64(contigReady) / 1048576.0),
 		WindowMiB:           round1(float64(winBytes) / 1048576.0),
 		ResidentMiB:         round2(float64(resUsed) / 1048576.0),
 		GlobalResidentMiB:   round2(float64(globalRes) / 1048576.0),
-		ActiveDirectChunks:  activeDirect,
 		ActiveTCPWorkers:    actTCPW,
-		TCPTarget:           tcpTgt,
+		Target:              snap.Target,
 		ActiveH3Workers:     actH3,
-		H3Target:            h3Tgt,
 		H3AssistOpen:        h3Assist,
 		ActiveAttempts:      actAtt,
 		GlobalSlotsUsed:     globalSlotsUsed,
@@ -1466,15 +1306,10 @@ func (ps *PerfSession) collectSample(isFinal bool) PerfSample {
 		WriterWaitMs:        round1(float64(dWrWaitNs) / 1e6),
 		WriterWriteMs:       round1(float64(dWrWriteNs) / 1e6),
 		MaxGapMs:            round1(float64(secGapNs) / 1e6),
-		QuotaWaitMs:         round1(float64(dQuotaNs) / 1e6),
-		DeltaWindowBlocked:  dWinBlk,
 		DeltaRescues:        dResc,
 		DeltaSplits:         dSplits,
-		DeltaSteals:         dSteals,
 		DeltaAttempts:       dAtt,
 		DeltaFailures:       dFail,
-		DeltaTimeouts:       dTO,
-		DeltaSlowKills:      dSlowK,
 		CPUPct:              round1(cpuPct),
 		CPUUserPct:          round1(cpuUserPct),
 		CPUSysPct:           round1(cpuSysPct),
@@ -1518,11 +1353,11 @@ func (ps *PerfSession) collectSample(isFinal bool) PerfSample {
 		Sample:     &sample,
 	})
 	if ps.logger.cfg.Stdout && !isFinal {
-		log.Printf("[perf %s t=%.1fs] %.1f/%.1fMiB (%.1f%%) | down=%.1fMbps (%.1fMiB/s) avg=%.1fMbps | up=%.1fMbps (tcp=%.1f h3=%.1f) a=%.3fx | ahead=%.1fM contig=%.1fM res=%.1fM dir=%d win=%.0fM | w=%dT/%dH att=%d resc=+%d | cpu=%.1f%%(u=%.1f/s=%.1f) rss=%.1fM shmem=%.1fM heap=%.1fM alloc=%.1fM/s gc=+%d gr=%d/%d | wait=%.0fms gap=%.0fms",
+		log.Printf("[perf %s t=%.1fs] %.1f/%.1fMiB (%.1f%%) | down=%.1fMbps (%.1fMiB/s) avg=%.1fMbps | up=%.1fMbps (tcp=%.1f h3=%.1f) a=%.3fx | ahead=%.1fM contig=%.1fM res=%.1fM win=%.0fM | w=%dT/%dH att=%d resc=+%d | cpu=%.1f%%(u=%.1f/s=%.1f) rss=%.1fM shmem=%.1fM heap=%.1fM alloc=%.1fM/s gc=+%d gr=%d/%d | wait=%.0fms gap=%.0fms",
 			ps.req.DownloadID, sample.ElapsedS, sample.DeliveredMiB, float64(ps.req.RequestedBytes)/1048576.0, sample.ProgressPct,
 			sample.DownMbps, sample.DownMiBs, sample.AvgDownMbps,
 			sample.UpMbps, sample.TCPMbps, sample.H3Mbps, sample.BodyAmpCum,
-			sample.AheadMiB, sample.ContiguousReadyMiB, sample.ResidentMiB, sample.ActiveDirectChunks, sample.WindowMiB,
+			sample.AheadMiB, sample.ContiguousReadyMiB, sample.ResidentMiB, sample.WindowMiB,
 			sample.ActiveTCPWorkers, sample.ActiveH3Workers, sample.ActiveAttempts, sample.DeltaRescues,
 			sample.CPUPct, sample.CPUUserPct, sample.CPUSysPct, sample.RSSMiB, sample.RSSShmemMiB, sample.HeapInuseMiB, sample.AllocMiBs,
 			sample.GCCyclesDelta, sample.Goroutines, sample.RunnableGoroutines, sample.WriterWaitMs, sample.MaxGapMs)
@@ -1532,79 +1367,19 @@ func (ps *PerfSession) collectSample(isFinal bool) PerfSample {
 
 // Hot-path recording hooks (all nil-safe).
 
-func (ps *PerfSession) RecordDispatch(isSplit, isSteal bool) {
+func (ps *PerfSession) RecordDispatch() {
 	if ps == nil {
 		return
 	}
 	if ps.firstDispatchNs.Load() == 0 {
 		ps.firstDispatchNs.CompareAndSwap(0, time.Now().UnixNano())
 	}
-	if isSplit {
-		ps.splitSuffixes.Add(1)
-	}
-	if isSteal {
-		ps.trailingSteals.Add(1)
-	}
-}
-
-func (ps *PerfSession) RecordRescueKind(kind string) {
-	if ps == nil {
-		return
-	}
-	switch kind {
-	case "head_backstop":
-		ps.headBackstops.Add(1)
-	case "head_race":
-		ps.headRaces.Add(1)
-	case "tcp_hedge":
-		ps.tcpHedges.Add(1)
-	case "split_suffix":
-		ps.splitSuffixes.Add(1)
-	case "hdr_rescue":
-		ps.hdrRescues.Add(1)
-	case "stall_rescue":
-		ps.stallRescues.Add(1)
-	case "slow_rescue":
-		ps.slowRescues.Add(1)
-	}
-}
-
-func (ps *PerfSession) RecordSpoolAlloc(isDirect bool, chunkBytes int64) {
-	if ps == nil {
-		return
-	}
-	if isDirect {
-		ps.directChunks.Add(1)
-		ps.directBytes.Add(chunkBytes)
-		ps.activeDirectChunks.Add(1)
-	} else {
-		ps.memfdChunks.Add(1)
-		ps.memfdBytes.Add(chunkBytes)
-	}
-}
-
-func (ps *PerfSession) RecordSpoolRelease(isDirect bool) {
-	if ps == nil {
-		return
-	}
-	if isDirect {
-		ps.activeDirectChunks.Add(-1)
-	}
-}
-
-func (ps *PerfSession) RecordQuotaWait(dur time.Duration) {
-	if ps == nil || dur <= 0 {
-		return
-	}
-	ps.quotaWaitCnt.Add(1)
-	ps.quotaWaitNs.Add(dur.Nanoseconds())
 }
 
 func (ps *PerfSession) RecordWriterWait(dur time.Duration) {
 	if ps == nil || dur <= 0 {
 		return
 	}
-	ps.writerWaitCnt.Add(1)
 	ps.writerWaitNs.Add(dur.Nanoseconds())
 }
 
@@ -1613,6 +1388,7 @@ func (ps *PerfSession) RecordWriterWrite(totalDelivered, deltaBytes int64, write
 		return
 	}
 	if deltaBytes > 0 {
+		ps.buckets.add(time.Since(ps.req.StartTime), deltaBytes)
 		if ps.firstDownNs.Load() == 0 {
 			ps.firstDownNs.CompareAndSwap(0, time.Now().UnixNano())
 		}
@@ -1649,14 +1425,6 @@ func (ps *PerfSession) RecordWriterWrite(totalDelivered, deltaBytes int64, write
 			ps.RecordEvent("stall_gap", fmt.Sprintf("gap=%.0fms delivered=%.1fMiB", float64(gapNs)/1e6, float64(totalDelivered)/1048576.0))
 		}
 	}
-}
-
-func (ps *PerfSession) RecordECMPEvict(ip string, bodyMBps float64) {
-	if ps == nil {
-		return
-	}
-	ps.ecmpEvictions.Add(1)
-	ps.RecordEvent("ecmp_evict", fmt.Sprintf("ip=%s body=%.2fMiB/s", ip, bodyMBps))
 }
 
 func (ps *PerfSession) RecordAuthRefresh() {
@@ -1702,12 +1470,6 @@ func (ps *PerfSession) RecordAttemptResult(rec AttemptRecord) {
 		return
 	}
 	switch rec.Outcome {
-	case OutcomeTimeoutHdr, OutcomeTimeoutStall:
-		ps.timeoutAttempts.Add(1)
-		ps.failedAttempts.Add(1)
-	case OutcomeSlowKill:
-		ps.slowKillCnt.Add(1)
-		ps.failedAttempts.Add(1)
 	case OutcomeUpstreamErr, OutcomeError:
 		ps.failedAttempts.Add(1)
 	}
@@ -1740,17 +1502,6 @@ func (ps *PerfSession) RecordAttemptResult(rec AttemptRecord) {
 			ta.bodyBytesOK += rec.BytesRead
 			ta.bodyDurOKS += rec.BodyDurS
 		}
-	case OutcomeTimeoutHdr:
-		ta.timeoutHdr++
-		ta.failed++
-	case OutcomeTimeoutStall:
-		ta.timeoutStall++
-		ta.failed++
-	case OutcomeSlowKill:
-		ta.slowKilled++
-		ta.failed++
-	case OutcomeStolen:
-		ta.stolen++
 	case OutcomeCanceled:
 		ta.canceled++
 	default:
@@ -1780,12 +1531,6 @@ func (ps *PerfSession) RecordAttemptResult(rec AttemptRecord) {
 				ea.bodyBytesOK += rec.BytesRead
 				ea.bodyDurOKS += rec.BodyDurS
 			}
-		case OutcomeTimeoutHdr, OutcomeTimeoutStall:
-			ea.timeouts++
-			ea.failed++
-		case OutcomeSlowKill:
-			ea.slowKilled++
-			ea.failed++
 		case OutcomeUpstreamErr, OutcomeError:
 			ea.failed++
 		}
@@ -1793,7 +1538,7 @@ func (ps *PerfSession) RecordAttemptResult(rec AttemptRecord) {
 	ps.mu.Unlock()
 }
 
-func (ps *PerfSession) Finish(status, errMsg string, written, firstDownNs int64, handoffGapMs, maxGapMs float64) *PerfDownloadReport {
+func (ps *PerfSession) Finish(status, errMsg string, written int64) *PerfDownloadReport {
 	if ps == nil {
 		return nil
 	}
@@ -1806,12 +1551,12 @@ func (ps *PerfSession) Finish(status, errMsg string, written, firstDownNs int64,
 	ps.mu.Lock()
 	haveSamples := len(ps.samples) > 0
 	ps.mu.Unlock()
-	if !haveSamples || time.Since(ps.prevProc.at) >= 20*time.Millisecond {
+	if !haveSamples || written != ps.prevDelivered || time.Since(ps.prevProc.at) >= 20*time.Millisecond {
 		ps.collectSample(true)
 	}
 	ps.RecordEvent(status, fmt.Sprintf("delivered=%.2fMiB err=%s", float64(written)/1048576.0, errMsg))
 
-	rep := ps.buildReport(status, errMsg, written, firstDownNs, handoffGapMs, maxGapMs, true, true)
+	rep := ps.buildReport(status, errMsg, written, true, true)
 	ps.logger.finalizeReport(ps, rep)
 
 	// Write summary envelope without duplicating the full samples slice already streamed tick-by-tick.
@@ -1830,24 +1575,23 @@ func (ps *PerfSession) Finish(status, errMsg string, written, firstDownNs int64,
 func (ps *PerfSession) liveSnapshot(includeSamples bool) *PerfDownloadReport {
 	ds := ps.ds
 	written := ds.sentBytes.Load()
-	firstDownNs := ps.firstDownNs.Load()
-	maxGapMs := float64(ps.maxGapNs.Load()) / 1e6
-	return ps.buildReport("running", "", written, firstDownNs, 0, maxGapMs, false, includeSamples)
+	return ps.buildReport("running", "", written, false, includeSamples)
 }
 
-func (ps *PerfSession) buildReport(status, errMsg string, written, firstDownNs int64, handoffGapMs, maxGapMs float64, finished, includeSamples bool) *PerfDownloadReport {
+func (ps *PerfSession) buildReport(status, errMsg string, written int64, finished, includeSamples bool) *PerfDownloadReport {
 	ds := ps.ds
+	snap := ds.view()
 	now := time.Now()
 	endProc := captureProcSnapshot()
 
 	dur := max(0.001, now.Sub(ps.req.StartTime).Seconds())
-	uniq := ds.uniqueCommitted.Load()
+	uniq := snap.Unique
 	upRead := ds.upstreamReadBytes.Load()
-	h3Bytes := ds.h3BodyBytes.Load()
+	h3Bytes := ds.h3v4BodyBytes.Load() + ds.h3v6BodyBytes.Load()
 	h3v4Bytes := ds.h3v4BodyBytes.Load()
 	h3v6Bytes := ds.h3v6BodyBytes.Load()
 	tcpBytes := ds.tcpCommittedBytes.Load()
-	totAtt := ds.totalAttemptsCnt.Load()
+	totAtt := snap.Attempts
 	reusedCnt := ds.reusedConnsCnt.Load()
 
 	aBody := 1.0
@@ -1868,12 +1612,6 @@ func (ps *PerfSession) buildReport(status, errMsg string, written, firstDownNs i
 			return 0
 		}
 		return round1(max(0.0, float64(time.Unix(0, ns).Sub(ps.req.StartTime).Microseconds())/1000.0))
-	}
-	if firstDownNs == 0 {
-		firstDownNs = ps.firstDownNs.Load()
-	}
-	if g := float64(ps.maxGapNs.Load()) / 1e6; g > maxGapMs {
-		maxGapMs = g
 	}
 
 	// Copy mutex-protected aggregates
@@ -1925,14 +1663,10 @@ func (ps *PerfSession) buildReport(status, errMsg string, written, firstDownNs i
 	copy(eventsCopy, ps.events)
 
 	tracksOut := make(map[string]PerfTrackSummary, len(ps.trackAggs))
-	var succAtt, failAtt, toHdr, toStall, slowK, stolenCnt int64
+	var succAtt, failAtt int64
 	for k, ta := range ps.trackAggs {
 		succAtt += ta.succeeded
 		failAtt += ta.failed
-		toHdr += ta.timeoutHdr
-		toStall += ta.timeoutStall
-		slowK += ta.slowKilled
-		stolenCnt += ta.stolen
 		avgTTFB := 0.0
 		if ta.ttfbCount > 0 {
 			avgTTFB = ta.ttfbSumMs / float64(ta.ttfbCount)
@@ -1951,10 +1685,6 @@ func (ps *PerfSession) buildReport(status, errMsg string, written, firstDownNs i
 			Attempts:     ta.attempts,
 			Succeeded:    ta.succeeded,
 			Failed:       ta.failed,
-			TimeoutHdr:   ta.timeoutHdr,
-			TimeoutStall: ta.timeoutStall,
-			SlowKilled:   ta.slowKilled,
-			Stolen:       ta.stolen,
 			Canceled:     ta.canceled,
 			ReusedConns:  ta.reused,
 			ReusedPct:    round1(rPct),
@@ -1962,22 +1692,22 @@ func (ps *PerfSession) buildReport(status, errMsg string, written, firstDownNs i
 			AvgTTFBms:    round1(avgTTFB),
 			P50TTFBms:    round1(p50),
 			P95TTFBms:    round1(p95),
+			P90TTFBms:    round1(perfQuantile(ta.ttfbSamples, .9)),
 			MaxTTFBms:    round1(ta.ttfbMaxMs),
 			AvgBodyMiBs:  round2(avgBody),
 		}
 	}
 
 	// Build endpoint summary table with live EWMA state from Booster
-	epStateMap := make(map[string]epSnapshot)
-	if ds.b != nil {
-		for _, k := range []TrackKind{TrackTCPv4, TrackH3v4, TrackH3v6} {
-			if tp := ds.b.tracks[k]; tp != nil {
-				for _, ep := range tp.allEndpoints() {
-					epStateMap[string(k)+"/"+ep.ip] = ep.snapshot(now)
-				}
+	epStateMap := make(map[string]endpointView)
+	if state := ds.b.sched.statsView.Load(); state != nil {
+		for track, rows := range *state {
+			for _, ep := range rows {
+				epStateMap[track+"/"+ep.IP] = ep
 			}
 		}
 	}
+
 	epsOut := make([]PerfEndpointSummary, 0, len(ps.epAggs))
 	for key, ea := range ps.epAggs {
 		avgTTFB := 0.0
@@ -1994,16 +1724,14 @@ func (ps *PerfSession) buildReport(status, errMsg string, written, firstDownNs i
 			Attempts:     ea.attempts,
 			Succeeded:    ea.succeeded,
 			Failed:       ea.failed,
-			Timeouts:     ea.timeouts,
-			SlowKilled:   ea.slowKilled,
 			ReusedConns:  ea.reused,
 			BytesReadMiB: round2(float64(ea.bytesRead) / 1048576.0),
 			AvgTTFBms:    round1(avgTTFB),
 			AvgBodyMiBs:  round2(avgBody),
 		}
 		if snap, ok := epStateMap[key]; ok {
-			row.EwmaBodyMiBs = round2(snap.bodyMBps)
-			row.State = snap.state
+			row.EwmaBodyMiBs = round2(snap.Body)
+			row.State = snap.State
 		}
 		epsOut = append(epsOut, row)
 	}
@@ -2110,9 +1838,7 @@ func (ps *PerfSession) buildReport(status, errMsg string, written, firstDownNs i
 		H3v4MiB:               toMiB(h3v4Bytes),
 		H3v6MiB:               toMiB(h3v6Bytes),
 		TCP4MiB:               toMiB(tcpBytes),
-		ChunksTotal:           ps.chunks,
-		PrefixStartIdx:        ps.pIdx,
-		WorkersSpawned:        ps.wrks,
+		ChunksTotal:           snap.Chunks,
 		Config:                ps.cfg,
 		PoolStart:             ps.pool0,
 		SampleIntervalMs:      ps.logger.cfg.Interval.Milliseconds(),
@@ -2124,13 +1850,12 @@ func (ps *PerfSession) buildReport(status, errMsg string, written, firstDownNs i
 			LinkMs:          round1(ps.req.LinkMs),
 			LinkCacheHit:    ps.req.LinkCacheHit,
 			MetaLinkMs:      round1(ps.req.MetaLinkMs),
-			RespHeaderMs:    round1(ps.req.RespHeaderMs),
+			RespHeaderMs:    relMs(ds.responseHeaderNs.Load()),
 			FirstDispatchMs: relMs(ps.firstDispatchNs.Load()),
 			FirstUpHeaderMs: relMs(ds.firstUpHeaderNs.Load()),
 			FirstUpBodyMs:   relMs(ds.firstUpBodyNs.Load()),
-			FirstDownBodyMs: relMs(firstDownNs),
-			HandoffGapMs:    round1(handoffGapMs),
-			MaxWriterGapMs:  round1(maxGapMs),
+			FirstDownBodyMs: relMs(ps.firstDownNs.Load()),
+			MaxWriterGapMs:  round1(float64(ps.maxGapNs.Load()) / 1e6),
 		},
 		Speed: PerfSpeedSummary{
 			AvgMiBs:         round2(float64(written) / 1048576.0 / dur),
@@ -2141,44 +1866,27 @@ func (ps *PerfSession) buildReport(status, errMsg string, written, firstDownNs i
 			P95SecMbps:      round1(p95Mbps),
 			SpeedCV:         round3(speedCV),
 			ZeroSpeedSecs:   zeroSecs,
-			MaxWriterGapMs:  round1(maxGapMs),
-			HandoffGapMs:    round1(handoffGapMs),
+			MaxWriterGapMs:  round1(float64(ps.maxGapNs.Load()) / 1e6),
 			RampMilestonesS: msCopy,
+			Throughput100ms: ps.buckets.summary(now.Sub(ps.req.StartTime), ps.logger.cfg.CrefMiBs),
 		},
 		Scheduler: PerfSchedulerSummary{
+			Hedges: snap.Hedges, Takeovers: snap.Takeovers, Drained: snap.Drained,
 			TotalAttempts:          totAtt,
 			SucceededAttempts:      succAtt,
 			FailedAttempts:         failAtt,
 			ReusedConns:            reusedCnt,
 			ReusedConnPct:          round1(reusedPct),
-			RescuesLaunched:        ds.rescuesLaunchedCnt.Load(),
-			HeadBackstops:          ps.headBackstops.Load(),
-			HeadRaces:              ps.headRaces.Load(),
-			TCPHedges:              ps.tcpHedges.Load(),
-			SplitSuffixes:          ps.splitSuffixes.Load(),
-			TrailingSteals:         ps.trailingSteals.Load(),
-			HdrRescues:             ps.hdrRescues.Load(),
-			StallRescues:           ps.stallRescues.Load(),
-			SlowRescues:            ps.slowRescues.Load(),
-			TimeoutHdr:             toHdr,
-			TimeoutStall:           toStall,
-			SlowKills:              slowK,
-			StolenStreams:          stolenCnt,
-			ECMPEvictions:          ps.ecmpEvictions.Load(),
+			RescuesLaunched:        snap.Hedges + snap.Splits + snap.Takeovers,
+			SplitSuffixes:          snap.Splits,
 			AuthRefreshes:          ps.authRefreshes.Load(),
 			Upstream429_5xx:        ps.upstream429_5xx.Load(),
 			Upstream403Rate:        ps.upstream403Rate.Load(),
-			WindowBlockedCount:     ds.windowBlockedCnt.Load(),
-			QuotaWaitCount:         ps.quotaWaitCnt.Load(),
-			TotalQuotaWaitMs:       round1(float64(ps.quotaWaitNs.Load()) / 1e6),
 			MemfdChunks:            ps.memfdChunks.Load(),
-			DirectChunks:           ps.directChunks.Load(),
-			MemfdMiB:               toMiB(ps.memfdBytes.Load()),
-			DirectMiB:              toMiB(ps.directBytes.Load()),
 			SendfileMiB:            toMiB(ps.sendfileBytes.Load()),
 			BufferedWriteMiB:       toMiB(ps.bufferedWriteBytes.Load()),
-			PeakAheadMiB:           toMiB(ds.peakAheadBytes.Load()),
-			PeakResidentMiB:        toMiB(ds.peakResBytes.Load()),
+			PeakAheadMiB:           toMiB(snap.PeakAhead),
+			PeakResidentMiB:        toMiB(snap.PeakResident),
 			TotalWriterWaitMs:      round1(float64(ps.writerWaitNs.Load()) / 1e6),
 			TotalWriterWriteMs:     round1(float64(ps.writerWriteNs.Load()) / 1e6),
 			WriterBackpressureSecs: bpSecs,

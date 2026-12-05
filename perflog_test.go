@@ -71,8 +71,8 @@ func TestPerfLoggerEverySecondEndToEnd(t *testing.T) {
 	logDir := t.TempDir()
 	b := makeTestBooster(t, Config{
 		OpenListAPI: srv.URL, WindowBytes: 16 * 1048576, ResidentBytes: 16 * 1048576, GlobalResCap: 32 * 1048576,
-		PrefixBytes: 2 * 1048576, CruiseBytes: 2 * 1048576, TCPWorkers: 2, H3v4Workers: 1, H3v6Workers: 1,
-		TCPCoalesceMax: 1, H3CruiseCap: 0,
+		TCPWorkers: 2, H3v4Workers: 1, H3v6Workers: 1,
+
 		PerfLog: PerfLogConfig{
 			Enabled:  true,
 			Dir:      logDir,
@@ -80,14 +80,8 @@ func TestPerfLoggerEverySecondEndToEnd(t *testing.T) {
 			Stdout:   true,
 		},
 	})
-	b.perf = newPerfLogger(b.cfg.PerfLog, b.cfg.SpoolDir)
-	defer b.perf.Close()
 	b.apiClient = srv.Client()
-	for idx, k := range []TrackKind{TrackTCPv4, TrackH3v4, TrackH3v6} {
-		ep := &endpoint{ip: fmt.Sprintf("127.0.0.%d", idx+1), track: k, state: StateHealthy, rts: []http.RoundTripper{srv.Client().Transport}}
-		b.tracks[k].eps = []*endpoint{ep}
-		b.tracks[k].refreshHealthyCount()
-	}
+	testLanes(b, srv.Client().Transport, 2)
 
 	boostSrv := httptest.NewServer(b)
 	defer boostSrv.Close()
@@ -316,16 +310,11 @@ func TestPerfLoggerAbortedDownloadRecorded(t *testing.T) {
 	logDir := t.TempDir()
 	b := makeTestBooster(t, Config{
 		OpenListAPI: srv.URL, WindowBytes: 16 * 1048576, ResidentBytes: 16 * 1048576, GlobalResCap: 32 * 1048576,
-		PrefixBytes: 2 * 1048576, CruiseBytes: 4 * 1048576, TCPWorkers: 2, H3v4Workers: 1, H3v6Workers: 1,
+		TCPWorkers: 2, H3v4Workers: 1, H3v6Workers: 1,
 		PerfLog: PerfLogConfig{Enabled: true, Dir: logDir, Interval: 200 * time.Millisecond, Stdout: false},
 	})
-	b.perf = newPerfLogger(b.cfg.PerfLog, b.cfg.SpoolDir)
-	defer b.perf.Close()
 	b.apiClient = srv.Client()
-	for _, k := range []TrackKind{TrackTCPv4, TrackH3v4, TrackH3v6} {
-		b.tracks[k].eps = []*endpoint{{ip: "127.0.0.1", track: k, state: StateHealthy, rts: []http.RoundTripper{srv.Client().Transport}}}
-		b.tracks[k].refreshHealthyCount()
-	}
+	testLanes(b, srv.Client().Transport, 2)
 
 	boostSrv := httptest.NewServer(b)
 	defer boostSrv.Close()
@@ -392,7 +381,7 @@ func TestPerfLoggerRotationAndPruning(t *testing.T) {
 		MaxFiles:    3,
 		MaxTotalMB:  16,
 		MaxRotateMB: 1,
-	}, "")
+	})
 	pl.enqueueJSONL(perfLogEnvelope{
 		Type:       "start",
 		Version:    appVersion,

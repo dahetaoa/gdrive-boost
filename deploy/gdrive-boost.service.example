@@ -5,9 +5,19 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-Environment="GOMEMLIMIT=64MiB"
+EnvironmentFile=/etc/gdrive-boost/openlist.env
+# The process further caps its Go heap target at one quarter of effective RAM.
+# The sparse spool is separate. Hosts of 512 MiB or less scale automatically.
+# For a 1 GiB service budget, append -resident-mb 128 -global-resident-mb 192
+# -max-slots 32 -spec-slots 6 and change -h3-warm-kib to 0 below.
+# Public probes maintain idle connections. Only recent Drive media body rates qualify H3 prefix copies.
+# Each idle H3 probe may read two capped public Discovery responses. Set -h3-warm-kib 0 to disable.
+StateDirectory=gdrive-boost
+# Opening-tail experiment: change only -opening-tail-delay to 150ms.
+# H3 body warming lasts 300 seconds after the last download (0 off, -1 always).
+Environment="GOMEMLIMIT=512MiB"
 Environment="GOGC=100"
-ExecStart=/usr/local/bin/gdrive-boost -listen :5249 -openlist-api http://127.0.0.1:5244 -openlist-token YOUR_OPENLIST_API_TOKEN
+ExecStart=/usr/local/bin/gdrive-boost -listen :5249 -openlist-api http://127.0.0.1:5244 -req-rate 20 -req-burst 150 -h3-warm-kib 512 -h3-warm-seconds 300 -opening-tail-delay 0 -node-memory /var/lib/gdrive-boost/node-memory.json
 Restart=always
 RestartSec=2
 LimitNOFILE=65535
