@@ -325,8 +325,8 @@ func TestOpenListDirSiblingPrefetchAndCooldown(t *testing.T) {
 	if listCalls.Load() != 1 {
 		t.Fatalf("expected 1 /api/fs/list call, got %d", listCalls.Load())
 	}
-	// ep02 and ep03 should be warm in both metaCache and linkCache; ep04 warm in metaCache only.
-	for _, sib := range []string{"/show/ep02.bin", "/show/ep03.bin"} {
+	// ep02, ep03, ep04 should be warm in both metaCache and linkCache (up to 4 adjacent siblings).
+	for _, sib := range []string{"/show/ep02.bin", "/show/ep03.bin", "/show/ep04.bin"} {
 		_, mHit, err := b.getMetaOptHit(context.Background(), sib, false)
 		if err != nil || !mHit {
 			t.Fatalf("expected metaCache hit for %s: hit=%v err=%v", sib, mHit, err)
@@ -336,10 +336,6 @@ func TestOpenListDirSiblingPrefetchAndCooldown(t *testing.T) {
 			t.Fatalf("expected linkCache hit for %s: hit=%v err=%v", sib, lHit, err)
 		}
 	}
-	_, mHit4, err := b.getMetaOptHit(context.Background(), "/show/ep04.bin", false)
-	if err != nil || !mHit4 {
-		t.Fatalf("expected metaCache hit for /show/ep04.bin")
-	}
 	// Repeated HEAD in the same directory must NOT re-list within cooldown.
 	w2 := httptest.NewRecorder()
 	b.ServeHTTP(w2, httptest.NewRequest(http.MethodHead, "/show/ep02.bin", nil))
@@ -347,7 +343,7 @@ func TestOpenListDirSiblingPrefetchAndCooldown(t *testing.T) {
 	if listCalls.Load() != 1 {
 		t.Fatalf("dir prefetch ignored 10m cooldown: listCalls=%d", listCalls.Load())
 	}
-	if linkCalls.Load() > 3 {
-		t.Fatalf("expected <=3 /api/fs/link calls (ep01 + 2 siblings), got %d", linkCalls.Load())
+	if linkCalls.Load() > 5 {
+		t.Fatalf("expected <=5 /api/fs/link calls (ep01 + up to 4 siblings), got %d", linkCalls.Load())
 	}
 }

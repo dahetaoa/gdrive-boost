@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -48,7 +49,86 @@ type listResp struct {
 	Message string `json:"message"`
 	Data    struct {
 		Content []listItem `json:"content"`
+		Total   int        `json:"total"`
 	} `json:"data"`
+}
+
+type mountTokenKey struct {
+	mount string
+	host  string
+}
+
+type mountTokenState struct {
+	token      string
+	prevToken  string
+	authHeader []string
+	seenAt     time.Time
+	knownFresh bool
+	expiresAt  time.Time
+}
+
+func mountPrefix(reqPath string) string {
+	clean := path.Clean("/" + strings.TrimSpace(reqPath))
+	if clean == "/" {
+		return "/"
+	}
+	trimmed := strings.TrimPrefix(clean, "/")
+	if idx := strings.IndexByte(trimmed, '/'); idx >= 0 {
+		return "/" + trimmed[:idx]
+	}
+	return "/"
+}
+
+func linkHost(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
+func extractBearerToken(h map[string][]string) (string, string) {
+	for k, vals := range h {
+		if !strings.EqualFold(k, "Authorization") {
+			continue
+		}
+		for _, v := range vals {
+			v = strings.TrimSpace(v)
+			if len(v) > 7 && strings.EqualFold(v[:7], "Bearer ") {
+				if tok := strings.TrimSpace(v[7:]); tok != "" {
+					return k, tok
+				}
+			}
+		}
+	}
+	return "", ""
+}
+
+func cloneHeaderMap(h map[string][]string) map[string][]string {
+	if len(h) == 0 {
+		return make(map[string][]string)
+	}
+	cp := make(map[string][]string, len(h))
+	for k, vals := range h {
+		cp[k] = slices.Clone(vals)
+	}
+	return cp
+}
+
+func setAuthHeader(h map[string][]string, vals []string) {
+	for k := range h {
+		if strings.EqualFold(k, "Authorization") {
+			delete(h, k)
+		}
+	}
+	h["Authorization"] = slices.Clone(vals)
+}
+
+func earlierTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 type cachedLink struct {
@@ -205,28 +285,208 @@ func (b *Booster) getLink(ctx context.Context, reqPath string, forceRefresh bool
 	return cl, err
 }
 
+func (b *Booster) recordMountToken(reqPath, rawURL string, hdr map[string][]string, now time.Time) (expiresAt time.Time, rotated bool, syncAuth []string, mount, host string) {
+	b.mountTokenMu.Lock()
+	defer b.mountTokenMu.Unlock()
+	b.lastOpenListLink = now
+
+	authKey, tok := extractBearerToken(hdr)
+	if tok == "" {
+		return now.Add(DefaultLinkTTL), false, nil, "", ""
+	}
+	mount = mountPrefix(reqPath)
+	host = linkHost(rawURL)
+	if host == "" {
+		return now.Add(DefaultLinkTTL), false, nil, "", ""
+	}
+	if b.mountTokens == nil {
+		b.mountTokens = make(map[mountTokenKey]*mountTokenState)
+	}
+	key := mountTokenKey{mount: mount, host: host}
+	st := b.mountTokens[key]
+	if st == nil {
+		// First observation of a Bearer token on this mount: remaining lifetime in OpenList
+		// is unknown, so cap conservatively at BearerUnknownAgeTTL to probe rotation early.
+		exp := now.Add(BearerUnknownAgeTTL)
+		authVals := slices.Clone(hdr[authKey])
+		b.mountTokens[key] = &mountTokenState{
+			token:      tok,
+			authHeader: authVals,
+			seenAt:     now,
+			knownFresh: false,
+			expiresAt:  exp,
+		}
+		return exp, false, nil, mount, host
+	}
+	if tok == st.token {
+		// Token unchanged: never blindly extend by 40m; bound by seenAt + BearerFreshTTL.
+		maxExp := st.seenAt.Add(BearerFreshTTL)
+		exp := st.expiresAt
+		if st.knownFresh {
+			exp = maxExp
+		}
+		if !now.Before(exp) {
+			if now.Before(maxExp) {
+				exp = earlierTime(now.Add(5*time.Minute), maxExp)
+			} else {
+				exp = now.Add(time.Minute)
+			}
+			st.expiresAt = exp
+		}
+		return exp, false, nil, mount, host
+	}
+	if tok == st.prevToken && now.Sub(st.seenAt) < 2*time.Minute && now.Before(st.expiresAt) {
+		// Out-of-order response carrying the just-retired token: upgrade to the newer token.
+		setAuthHeader(hdr, st.authHeader)
+		return st.expiresAt, false, nil, mount, host
+	}
+	// Bearer token rotated: OpenList refreshed Google OAuth credentials for this mount.
+	exp := now.Add(BearerFreshTTL)
+	authVals := slices.Clone(hdr[authKey])
+	st.prevToken = st.token
+	st.token = tok
+	st.authHeader = authVals
+	st.seenAt = now
+	st.knownFresh = true
+	st.expiresAt = exp
+	return exp, true, authVals, mount, host
+}
+
+func (b *Booster) syncMountLinks(originPath, mount, host string, authVals []string, expiresAt time.Time) {
+	if len(authVals) == 0 || host == "" {
+		return
+	}
+	b.linkCache.mu.Lock()
+	defer b.linkCache.mu.Unlock()
+	for p, entry := range b.linkCache.entries {
+		if p == originPath || mountPrefix(p) != mount || linkHost(entry.URL) != host {
+			continue
+		}
+		if _, existingTok := extractBearerToken(entry.Header); existingTok == "" {
+			continue
+		}
+		cloned := cloneHeaderMap(entry.Header)
+		setAuthHeader(cloned, authVals)
+		entry.Header = cloned
+		entry.ExpiresAt = expiresAt
+		entry.RefreshAfter = time.Time{}
+		b.linkCache.entries[p] = entry
+	}
+}
+
+func (b *Booster) recordLastLinkPath(reqPath string, onlyIfEmpty bool) {
+	if reqPath == "" {
+		return
+	}
+	b.mountTokenMu.Lock()
+	if !onlyIfEmpty || b.lastKnownLinkPath == "" {
+		b.lastKnownLinkPath = reqPath
+	}
+	b.mountTokenMu.Unlock()
+}
+
+func (b *Booster) hasNewerLink(reqPath string, current cachedLink) bool {
+	now := time.Now()
+	b.linkCache.mu.Lock()
+	cached, ok := b.linkCache.entries[reqPath]
+	b.linkCache.mu.Unlock()
+	if ok && cached.URL != "" && now.Before(cached.ExpiresAt) && !sameLink(current, cached) {
+		return true
+	}
+	if _, tok := extractBearerToken(current.Header); tok != "" {
+		key := mountTokenKey{mount: mountPrefix(reqPath), host: linkHost(current.URL)}
+		b.mountTokenMu.Lock()
+		st := b.mountTokens[key]
+		newer := st != nil && st.token != "" && st.token != tok && now.Before(st.expiresAt)
+		b.mountTokenMu.Unlock()
+		return newer
+	}
+	return false
+}
+
+// Keep OpenList's outbound HTTP/2 connection to Google Drive warm by silently
+// pinging the most recently accessed path every OpenListKeepaliveInterval (90s).
+// Also discovers mount-level OAuth Bearer token rotations proactively.
+func (b *Booster) keepaliveOpenList(now time.Time) {
+	b.mountTokenMu.Lock()
+	target := b.lastKnownLinkPath
+	lastCall := b.lastOpenListLink
+	b.mountTokenMu.Unlock()
+
+	if target == "" {
+		var latest time.Time
+		b.linkCache.mu.Lock()
+		for p, cl := range b.linkCache.entries {
+			if target == "" || cl.LastAccess.After(latest) {
+				target = p
+				latest = cl.LastAccess
+			}
+		}
+		b.linkCache.mu.Unlock()
+		if target == "" {
+			return
+		}
+	}
+	if !lastCall.IsZero() && now.Sub(lastCall) < OpenListKeepaliveInterval {
+		return
+	}
+	b.mountTokenMu.Lock()
+	if !b.lastOpenListLink.IsZero() && now.Sub(b.lastOpenListLink) < OpenListKeepaliveInterval {
+		b.mountTokenMu.Unlock()
+		return
+	}
+	b.lastOpenListLink = now
+	if b.lastKnownLinkPath == "" {
+		b.lastKnownLinkPath = target
+	}
+	b.mountTokenMu.Unlock()
+
+	b.runBackground(func() {
+		rctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
+		defer cancel()
+		_, _ = b.getLink(rctx, target, true)
+	})
+}
+
+func linkRefreshLead(cl cachedLink) time.Duration {
+	if _, tok := extractBearerToken(cl.Header); tok != "" {
+		return ProactiveRefreshLead
+	}
+	return 25 * time.Minute
+}
+
 func (b *Booster) getLinkHit(ctx context.Context, reqPath string, forceRefresh bool) (cachedLink, bool, error) {
 	onHit := func(cl *cachedLink) {
 		now := time.Now()
 		cl.LastAccess = now
-		if time.Until(cl.ExpiresAt) < 25*time.Minute && now.After(cl.RefreshAfter) {
+		if time.Until(cl.ExpiresAt) < linkRefreshLead(*cl) && now.After(cl.RefreshAfter) {
 			cl.RefreshAfter = now.Add(30 * time.Second)
 			b.runBackground(func() {
-				rctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+				rctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
 				defer cancel()
 				_, _ = b.getLink(rctx, reqPath, true)
 			})
 		}
 	}
-	return b.linkCache.do(ctx, reqPath, forceRefresh, onHit, func() (cachedLink, error) {
+	var tokenRotated atomic.Bool
+	cl, hit, err := b.linkCache.do(ctx, reqPath, forceRefresh, onHit, func() (cachedLink, error) {
+		fctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
+		defer cancel()
 		var lResp linkResp
-		if err := b.callOpenList(b.ctx, "/api/fs/link", map[string]any{"path": reqPath}, &lResp); err != nil || lResp.Code != 200 || lResp.Data.URL == "" {
+		if err := b.callOpenList(fctx, "/api/fs/link", map[string]any{"path": reqPath}, &lResp); err != nil || lResp.Code != 200 || lResp.Data.URL == "" {
 			return cachedLink{}, fmt.Errorf("openlist link failed: %v (%s)", err, lResp.Message)
 		}
 		if u, uerr := url.Parse(lResp.Data.URL); uerr != nil || u.Scheme != "https" || u.Host == "" {
 			return cachedLink{}, fmt.Errorf("invalid upstream link URL")
 		}
-		access := time.Now()
+		now := time.Now()
+		hdr := cloneHeaderMap(lResp.Data.Header)
+		expiresAt, rotated, syncAuth, mount, host := b.recordMountToken(reqPath, lResp.Data.URL, hdr, now)
+		if rotated {
+			b.syncMountLinks(reqPath, mount, host, syncAuth, expiresAt)
+			tokenRotated.Store(true)
+		}
+		access := now
 		if forceRefresh {
 			b.linkCache.mu.Lock()
 			if prev, ok := b.linkCache.entries[reqPath]; ok {
@@ -234,8 +494,15 @@ func (b *Booster) getLinkHit(ctx context.Context, reqPath string, forceRefresh b
 			}
 			b.linkCache.mu.Unlock()
 		}
-		return cachedLink{LastAccess: access, URL: lResp.Data.URL, Header: lResp.Data.Header, ExpiresAt: time.Now().Add(40 * time.Minute)}, nil
+		return cachedLink{LastAccess: access, URL: lResp.Data.URL, Header: hdr, ExpiresAt: expiresAt}, nil
 	})
+	if err == nil {
+		if tokenRotated.Load() {
+			b.tokenEpoch.Add(1)
+		}
+		b.recordLastLinkPath(reqPath, forceRefresh)
+	}
+	return cl, hit, err
 }
 
 type metaLinkTiming struct {
@@ -275,14 +542,40 @@ func sameLink(a, b cachedLink) bool {
 	return a.URL == b.URL && maps.EqualFunc(a.Header, b.Header, slices.Equal[[]string])
 }
 
-func (b *Booster) refreshCredential(ctx context.Context, path string, old cachedLink) (cachedLink, error) {
+func (b *Booster) refreshCredential(ctx context.Context, reqPath string, old cachedLink) (cachedLink, error) {
+	now := time.Now()
 	b.linkCache.mu.Lock()
-	current := b.linkCache.entries[path]
+	current := b.linkCache.entries[reqPath]
 	b.linkCache.mu.Unlock()
-	if !sameLink(old, current) && current.URL != "" && time.Now().Before(current.ExpiresAt) {
+	if !sameLink(old, current) && current.URL != "" && now.Before(current.ExpiresAt) {
 		return current, nil
 	}
-	return b.getLink(ctx, path, true)
+	// If another file on the same mount already rotated the Bearer token while this
+	// entry was absent from linkCache, apply it locally without another OpenList call.
+	if _, oldTok := extractBearerToken(old.Header); oldTok != "" && old.URL != "" {
+		key := mountTokenKey{mount: mountPrefix(reqPath), host: linkHost(old.URL)}
+		b.mountTokenMu.Lock()
+		st := b.mountTokens[key]
+		var authVals []string
+		var exp time.Time
+		if st != nil && st.token != "" && st.token != oldTok && now.Before(st.expiresAt) {
+			authVals = slices.Clone(st.authHeader)
+			exp = st.expiresAt
+		}
+		b.mountTokenMu.Unlock()
+		if len(authVals) > 0 {
+			updated := old
+			updated.Header = cloneHeaderMap(old.Header)
+			setAuthHeader(updated.Header, authVals)
+			updated.ExpiresAt = exp
+			updated.RefreshAfter = time.Time{}
+			b.linkCache.mu.Lock()
+			b.linkCache.entries[reqPath] = updated
+			b.linkCache.mu.Unlock()
+			return updated, nil
+		}
+	}
+	return b.getLink(ctx, reqPath, true)
 }
 
 // Drop stale cached metadata and detach an in-flight refresh so a future
@@ -308,7 +601,7 @@ func (b *Booster) refreshRecentLinks(now time.Time) {
 	for p, link := range b.linkCache.entries {
 		if now.Sub(link.LastAccess) < 40*time.Minute {
 			activePaths = append(activePaths, p)
-			if link.ExpiresAt.Sub(now) < 25*time.Minute && !now.Before(link.RefreshAfter) {
+			if link.ExpiresAt.Sub(now) < linkRefreshLead(link) && !now.Before(link.RefreshAfter) {
 				link.RefreshAfter = now.Add(30 * time.Second)
 				b.linkCache.entries[p] = link
 				linkPaths = append(linkPaths, p)
@@ -336,7 +629,9 @@ func (b *Booster) refreshRecentLinks(now time.Time) {
 				if b.ctx.Err() != nil {
 					return
 				}
-				_, _ = b.getLink(b.ctx, p, true)
+				rctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
+				_, _ = b.getLink(rctx, p, true)
+				cancel()
 			}
 			for _, p := range metaPaths {
 				if b.ctx.Err() != nil {
@@ -350,19 +645,43 @@ func (b *Booster) refreshRecentLinks(now time.Time) {
 
 func (b *Booster) prefetchHeadLink(reqPath string) {
 	now := time.Now()
-	if prior := b.nextHeadPrefetch.Load(); prior > now.UnixNano() || !b.nextHeadPrefetch.CompareAndSwap(prior, now.Add(HeadPrefetchInterval).UnixNano()) {
+	b.headPrefetchMu.Lock()
+	if b.headPrefetched == nil {
+		b.headPrefetched = make(map[string]time.Time)
+	}
+	if last, ok := b.headPrefetched[reqPath]; ok && now.Sub(last) < HeadPrefetchDedup {
+		b.headPrefetchMu.Unlock()
 		return
 	}
+	if len(b.headPrefetched) > 256 {
+		for k, t := range b.headPrefetched {
+			if now.Sub(t) >= HeadPrefetchDedup {
+				delete(b.headPrefetched, k)
+			}
+		}
+	}
+	b.headPrefetched[reqPath] = now
+	b.headPrefetchMu.Unlock()
+
 	b.runBackground(func() {
-		if _, err := b.getLink(b.ctx, reqPath, false); err == nil {
+		rctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
+		defer cancel()
+		if _, err := b.getLink(rctx, reqPath, false); err == nil {
 			b.prefetchDirSiblings(reqPath)
 		}
 	})
 }
 
+const (
+	dirPrefetchPerPage     = 100
+	dirPrefetchMaxPages    = 5
+	dirPrefetchMaxSiblings = 4
+	dirPrefetchPace        = 100 * time.Millisecond
+)
+
 // Non-blocking directory-level sibling warm: lists the parent directory at most
 // once per 10 minutes (using OpenList's cached listing), seeds sibling metadata
-// without extra /api/fs/get calls, and pre-warms at most 2 adjacent sibling links.
+// without extra /api/fs/get calls, and gently pre-warms up to 4 adjacent sibling links.
 func (b *Booster) prefetchDirSiblings(reqPath string) {
 	dir := path.Dir(reqPath)
 	if dir == "" || dir == "." {
@@ -388,37 +707,47 @@ func (b *Booster) prefetchDirSiblings(reqPath string) {
 	b.dirPrefetchMu.Unlock()
 
 	b.runBackground(func() {
-		rctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
+		rctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
 		defer cancel()
-		var lResp listResp
-		if err := b.callOpenList(rctx, "/api/fs/list", map[string]any{"path": dir, "page": 1, "per_page": 32, "refresh": false}, &lResp); err != nil || lResp.Code != 200 || len(lResp.Data.Content) == 0 {
-			return
-		}
-		ts := time.Now()
 		var siblings []string
 		selfIdx := -1
-		b.metaCache.mu.Lock()
-		for _, item := range lResp.Data.Content {
-			if item.IsDir || item.Name == "" || item.Size <= 0 {
-				continue
+		fetchedItems := 0
+		ts := time.Now()
+		for page := 1; page <= dirPrefetchMaxPages; page++ {
+			var lResp listResp
+			if err := b.callOpenList(rctx, "/api/fs/list", map[string]any{"path": dir, "page": page, "per_page": dirPrefetchPerPage, "refresh": false}, &lResp); err != nil || lResp.Code != 200 || len(lResp.Data.Content) == 0 {
+				break
 			}
-			full := path.Join(dir, item.Name)
-			if full == reqPath {
-				selfIdx = len(siblings)
-			}
-			siblings = append(siblings, full)
-			if prev, ok := b.metaCache.entries[full]; !ok || ts.After(prev.FreshUntil) {
-				if len(b.metaCache.entries) <= 512 {
-					b.metaCache.entries[full] = metaFromFields(item.Name, item.Size, false, item.Modified, item.HashInfo, ts)
+			fetchedItems += len(lResp.Data.Content)
+			b.metaCache.mu.Lock()
+			for _, item := range lResp.Data.Content {
+				if item.IsDir || item.Name == "" || item.Size <= 0 {
+					continue
+				}
+				full := path.Join(dir, item.Name)
+				if full == reqPath {
+					selfIdx = len(siblings)
+				}
+				siblings = append(siblings, full)
+				if prev, ok := b.metaCache.entries[full]; !ok || ts.After(prev.FreshUntil) {
+					if len(b.metaCache.entries) <= 512 {
+						b.metaCache.entries[full] = metaFromFields(item.Name, item.Size, false, item.Modified, item.HashInfo, ts)
+					}
 				}
 			}
+			b.metaCache.mu.Unlock()
+			if selfIdx >= 0 || len(lResp.Data.Content) < dirPrefetchPerPage || lResp.Data.Total <= fetchedItems {
+				break
+			}
 		}
-		b.metaCache.mu.Unlock()
+		if len(siblings) == 0 {
+			return
+		}
 
-		// Warm up to 2 adjacent uncached sibling links (preferring the next entries in order).
+		// Warm up to 4 adjacent uncached sibling links (preferring the next entries in order).
 		var targets []string
 		addTarget := func(p string) {
-			if p == reqPath || len(targets) >= 2 {
+			if p == reqPath || len(targets) >= dirPrefetchMaxSiblings {
 				return
 			}
 			b.linkCache.mu.Lock()
@@ -430,10 +759,10 @@ func (b *Booster) prefetchDirSiblings(reqPath string) {
 			}
 		}
 		if selfIdx >= 0 {
-			for i := selfIdx + 1; i < len(siblings) && len(targets) < 2; i++ {
+			for i := selfIdx + 1; i < len(siblings) && len(targets) < dirPrefetchMaxSiblings; i++ {
 				addTarget(siblings[i])
 			}
-			for i := selfIdx - 1; i >= 0 && len(targets) < 2; i-- {
+			for i := selfIdx - 1; i >= 0 && len(targets) < dirPrefetchMaxSiblings; i-- {
 				addTarget(siblings[i])
 			}
 		} else {
@@ -441,7 +770,16 @@ func (b *Booster) prefetchDirSiblings(reqPath string) {
 				addTarget(p)
 			}
 		}
-		for _, p := range targets {
+		for i, p := range targets {
+			if i > 0 {
+				timer := time.NewTimer(dirPrefetchPace)
+				select {
+				case <-rctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
 			if rctx.Err() != nil {
 				return
 			}

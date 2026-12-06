@@ -6,9 +6,16 @@ import (
 )
 
 const openingFront = 64 * MiB
+const seamMid = openingFront + 16*MiB
+const seamEnd = openingFront + 48*MiB
+const seamSent = 96 * MiB
 const openingFocusWindow = 1200 * time.Millisecond
 const openingQuiet = 250 * time.Millisecond
 const bodyFresh = 30 * time.Second
+
+func openingProtected(s *schedSession, p *interval) bool {
+	return p.span.Lo < openingFront || (s.sent < seamSent && p.span.Lo < seamEnd)
+}
 
 // Fine-grained prefix chunks: 0..2 MiB (0.25 + 0.5 + 0.5 + 0.75 = 4 pieces),
 // 2..16 MiB (14 x 1.0 MiB), 16..64 MiB (32 x 1.5 MiB) = 50 pieces total.
@@ -31,7 +38,11 @@ func (st *schedState) freshBody(l *schedLane) bool {
 	return l.ready && !l.invalid && !l.lastBody.IsZero() && st.now.Sub(l.lastBody) < bodyFresh
 }
 func (st *schedState) warmPrimed(l *schedLane) bool {
-	return l.ready && !l.invalid && !l.warmPrimedAt.IsZero() && st.now.Sub(l.warmPrimedAt) < 2*Keepalive
+	ttl := 2 * Keepalive
+	if st.longIdle() || l.warmLongIdle {
+		ttl = LongIdleWarmTTL
+	}
+	return l.ready && !l.invalid && !l.warmPrimedAt.IsZero() && st.now.Sub(l.warmPrimedAt) < ttl
 }
 func (st *schedState) fastPrimed(l *schedLane) bool {
 	return st.warmPrimed(l) && (l.warmRate == 0 || l.warmRate >= H3Rate/2) && (l.openingRate == 0 || l.openingRate >= H3Rate/2)
@@ -227,7 +238,7 @@ func (st *schedState) repairOpening(s *schedSession, a *schedAttempt, out *[]Eff
 		}
 		dnote(frontier, rescueLabels[reason], ev)
 	}
-	if p.span.Lo >= openingFront || s.backpressure {
+	if !openingProtected(s, p) || s.backpressure {
 		mark(rescueNotEligible)
 		return false
 	}
@@ -294,7 +305,7 @@ func (st *schedState) repairOpening(s *schedSession, a *schedAttempt, out *[]Eff
 	peerRef := st.peerTCPRate()
 	stall := !a.header.IsZero() && quiet >= openingQuiet
 	crawling := !a.header.IsZero() && observed < peerRef*SlowRatio
-	slowOpening := !a.header.IsZero() && observed < peerRef*0.6
+	slowOpening := (p.span.Lo < openingFront || frontier) && !a.header.IsZero() && observed < peerRef*0.6
 	if !pausedBad && !a.header.IsZero() && !stall && !crawling && !slowOpening {
 		mark(rescueNoGain)
 		return false
@@ -328,7 +339,7 @@ func (st *schedState) repairOpening(s *schedSession, a *schedAttempt, out *[]Eff
 			return false
 		}
 	}
-	if !pausedBad && !a.header.IsZero() && !p.rescued && a.grant < a.stop && st.active-st.specs < st.normalLimit() && (stall || crawling || slowOpening) {
+	if !pausedBad && !a.header.IsZero() && !p.rescued && a.grant < a.stop && st.active-st.specs < st.normalLimit() && (stall || crawling || slowOpening) && !(frontier && (stall || crawling)) {
 		if cut := splitPoint(a.commit, a.grant, a.stop, max(1, observed), max(1, st.openingRescueRate(best)), st.rescueDelay(best), MinSize); cut > 0 {
 			p.rescued = true
 			if stall || crawling {

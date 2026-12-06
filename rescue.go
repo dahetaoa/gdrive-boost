@@ -40,7 +40,7 @@ func (st *schedState) watchAttempts(out *[]Effect) {
 				}
 				dnote(frontier, rescueLabels[reason], ev)
 			}
-			if p.span.Lo < openingFront {
+			if openingProtected(s, p) {
 				for _, sid := range []uint64{p.shadow, p.shadow2} {
 					if sh := st.attempts[sid]; sh != nil && !sh.canceled && sh.lane.Track != TrackTCPv4 && sh.header.IsZero() && sh.lease.BodyProbe > 0 && st.now.Sub(sh.started) >= st.trackP90(TrackTCPv4)+TCPColdRamp {
 						st.stop(sh, out)
@@ -57,7 +57,7 @@ func (st *schedState) watchAttempts(out *[]Effect) {
 				}
 				continue
 			}
-			if p.span.Lo < openingFront && st.hasTrack(TrackTCPv4) {
+			if openingProtected(s, p) && st.hasTrack(TrackTCPv4) {
 				st.repairOpening(s, a, out)
 				continue
 			}
@@ -90,7 +90,7 @@ func (st *schedState) watchAttempts(out *[]Effect) {
 			}
 			eta := remaining / max(1, observed)
 			age := st.now.Sub(a.started).Seconds()
-			badPath := oldNode.state == StateDegraded || oldNode.state == StateQuarantined
+			badPath := oldNode.state == StateDegraded || oldNode.state == StateQuarantined || oldNode.state == StateHalfOpen
 			headerLate := a.header.IsZero() && age >= 1.2*oldHeader
 			if a.header.IsZero() {
 				wait := max(oldHeader/4, oldHeader-age)
@@ -175,6 +175,10 @@ func (st *schedState) watchAttempts(out *[]Effect) {
 				}
 			}
 			if !badPath && !stall && (a.measuredAt.IsZero() || a.rate == 0 && st.now.Sub(a.measuredAt) < RateSample || st.now.Sub(a.header)-a.paused < ramp) {
+				mark(rescueYoung)
+				continue
+			}
+			if oldNode.state == StateHalfOpen && !stall && (a.measuredAt.IsZero() || st.now.Sub(a.header)-a.paused < RateSample) {
 				mark(rescueYoung)
 				continue
 			}

@@ -190,6 +190,14 @@ func (st *schedState) observeLane(a *schedAttempt, r attemptResult) {
 	}
 }
 
+func (st *schedState) strikeNode(n *nodeScore) {
+	wasHalfOpen := n.state == StateHalfOpen
+	n.strike(st.now)
+	if n.state == StateQuarantined && st.slowPrefixMemo(n) && (wasHalfOpen || n.isolations >= 2) {
+		n.until = st.now.Add(min(MaxIsolation, Isolation*time.Duration(1<<min(15, n.isolations))))
+	}
+}
+
 func (st *schedState) recordBody(a *schedAttempt, r attemptResult, redialed bool) {
 	n := a.lane.node
 	n.successes++
@@ -216,8 +224,8 @@ func (st *schedState) recordBody(a *schedAttempt, r attemptResult, redialed bool
 			n.eff = blend(n.eff, float64(a.commit-a.lease.Span.Lo)/dt.Seconds(), SampleWeight)
 		}
 		ref := st.medianRate(n.key.Track, n)
-		if !redialed && a.lane.Track == TrackTCPv4 && ref > 0 && observed < SlowRatio*ref && n.speed < ref/2 && elapsed > 2*n.delay(st.tun, true, 90) {
-			n.strike(st.now)
+		if !redialed && a.lane.Track == TrackTCPv4 && ref > 0 && observed < SlowRatio*ref && n.speed < ref/2 && (n.state == StateHalfOpen || n.state == StateDegraded || elapsed > 2*n.delay(st.tun, true, 90)) {
+			st.strikeNode(n)
 			return
 		}
 	}

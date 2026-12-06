@@ -208,15 +208,20 @@ func TestWarmPeriodModesAndPublicAccounting(t *testing.T) {
 	st.idleSince = st.now
 	l := st.lanes[0]
 	st.now = st.now.Add(4 * time.Minute)
-	if st.warmBytes(l) == 0 {
+	if st.warmBytes(l) != 512<<10 {
 		t.Fatal("warm period ended early")
 	}
 	st.now = st.now.Add(time.Minute)
-	if st.warmBytes(l) != 0 {
-		t.Fatal("warm period did not expire")
+	if st.warmBytes(l) != MinSize {
+		t.Fatalf("expected long-idle micro-warm MinSize (256 KiB), got %d", st.warmBytes(l))
 	}
+	l.warmPrimedAt = st.now
+	if st.warmBytes(l) != 0 {
+		t.Fatal("long-idle micro-warm repeated within 3*Keepalive")
+	}
+	l.warmPrimedAt = time.Time{}
 	st.tun.WarmFor = -time.Second
-	if st.warmBytes(l) == 0 {
+	if st.warmBytes(l) != 512<<10 {
 		t.Fatal("always-on is cold")
 	}
 	st.tun.WarmFor = 0

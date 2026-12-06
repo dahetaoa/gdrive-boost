@@ -42,8 +42,9 @@ func TestFrontierRescueAtFullNormalConcurrency(t *testing.T) {
 func TestRollingCreditRefillsBeforeExhaustion(t *testing.T) {
 	tun := defaults()
 	tun.PrefixMax = 2 * MiB
-	s := newSim(t, tun, simLanes(60, 0))
-	s.state.lim.slots, s.state.lim.softTCP = 80, 60
+	tun.StartupSlots = 62
+	s := newSim(t, tun, simLanes(64, 0))
+	s.state.lim.slots, s.state.lim.softTCP = 80, 64
 	s.open(1, 128*MiB, false)
 	var a *fakeAttempt
 	for _, x := range s.attempts {

@@ -285,9 +285,31 @@ func TestIdleH3PrimingStopsWithDemandOrInactivity(t *testing.T) {
 	}
 	state.live = nil
 	state.now = state.now.Add(tun.WarmFor)
-	if count() != 0 {
-		t.Fatal("idle probe continued without recent demand")
+	var longEffects []Effect
+	for _, l := range state.lanes {
+		l.warmBusy = false
+		l.nextWarm = time.Time{}
 	}
+	state.warm(&longEffects)
+	for _, e := range longEffects {
+		if e.Kind == efWarm && (e.WarmBytes != MinSize || !e.SingleProbe) {
+			t.Fatalf("expected long-idle single 256 KiB micro-probe, got %+v", e)
+		}
+	}
+	for _, l := range state.lanes {
+		l.warmPrimedAt = state.now
+	}
+	if count() != 0 {
+		t.Fatal("long-idle probe repeated before 3*Keepalive period elapsed")
+	}
+	state.tun.WarmFor = 0
+	for _, l := range state.lanes {
+		l.warmPrimedAt = time.Time{}
+	}
+	if count() != 0 {
+		t.Fatal("WarmFor=0 still emitted idle probes")
+	}
+	state.tun.WarmFor = tun.WarmFor
 	state.lastDemand = state.now
 	state.tun.H3WarmBytes = 0
 	if count() != 0 {

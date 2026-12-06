@@ -28,6 +28,7 @@ func (st *schedState) choose(s *schedSession, p *interval, pos int64, hedge, bac
 	var best *schedLane
 	bestScore := 1e30
 	head := pos <= s.ready
+	nearReady := pos-s.ready < openingFront
 	prefix := st.prefixFor(s)
 	initial := pos < prefix && s.sent < prefix
 	tcpFree := st.hasAvailableTCP(s, pos)
@@ -50,6 +51,11 @@ func (st *schedState) choose(s *schedSession, p *interval, pos int64, hedge, bac
 		}
 		if l.warmBusy || l.invalid && (l.node.state != StateQuarantined || st.now.Before(l.nextWarm)) || (n.state == StateDegraded || n.state == StateHalfOpen) && n.inflight > 0 {
 			continue
+		}
+		if nearReady && (n.state == StateHalfOpen || n.state == StateDegraded || (l.Track == TrackTCPv4 && st.slowPrefixMemo(n))) {
+			if (p == nil || p.retries <= 1) && !hedge && st.hasHealthyNearPool(l) {
+				continue
+			}
 		}
 		if p != nil && p.business.Kind == resultBusiness {
 			if st.otherTrack(p.businessTrack) && !differentFamily(l.Track, p.businessTrack) {
@@ -198,12 +204,16 @@ func (st *schedState) hasAvailableTCP(s *schedSession, pos int64) bool {
 		return false
 	}
 	head := pos <= s.ready
+	nearReady := pos-s.ready < openingFront
 	for _, l := range st.lanes {
 		n := l.node
 		if l.Track != TrackTCPv4 || l.retired || l.invalid || l.reserved || l.warmBusy || l.busy() || n.state == StateQuarantined {
 			continue
 		}
 		if (n.state == StateDegraded || n.state == StateHalfOpen) && n.inflight > 0 {
+			continue
+		}
+		if nearReady && (n.state == StateDegraded || n.state == StateHalfOpen || st.slowPrefixMemo(n)) && st.hasHealthyNearPool(l) {
 			continue
 		}
 		if pos >= openingFront && st.tooSlow(l) {
@@ -218,6 +228,29 @@ func (st *schedState) hasAvailableTCP(s *schedSession, pos int64) bool {
 		return true
 	}
 	return false
+}
+
+func (st *schedState) hasHealthyNearPool(skip *schedLane) bool {
+	if st.freightFloor > 0 && (skip.Track == TrackTCPv4) == st.hasTrack(TrackTCPv4) {
+		return true
+	}
+	healthy := 0
+	for _, l := range st.lanes {
+		if l.node == skip.node || (l.Track == TrackTCPv4) != (skip.Track == TrackTCPv4) || l.retired || l.invalid || l.reserved {
+			continue
+		}
+		if l.node.state != StateHealthy && l.node.state != StateCandidate {
+			continue
+		}
+		if l.Track == TrackTCPv4 && st.slowPrefixMemo(l.node) {
+			continue
+		}
+		if !l.busy() && !l.warmBusy {
+			return true
+		}
+		healthy++
+	}
+	return healthy >= st.tun.AdmitMin
 }
 func (st *schedState) underTrackCap(s *schedSession, tr TrackKind) bool {
 	if tr == TrackTCPv4 {
@@ -240,6 +273,10 @@ func (st *schedState) participantCount() int {
 }
 func (st *schedState) canWork(s *schedSession) bool {
 	return !s.detached && s.errStatus == 0 && !s.authBlocked && s.sent < s.size && (s.writing.IsZero() || st.now.Sub(s.writing) < WriterPause)
+}
+
+func (st *schedState) canGrant(s *schedSession) bool {
+	return !s.detached && s.errStatus == 0 && s.sent < s.size && (s.writing.IsZero() || st.now.Sub(s.writing) < WriterPause)
 }
 
 func (st *schedState) dispatch(out *[]Effect) {
@@ -403,6 +440,16 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 		if frontFocus {
 			size = min(size, 4*MiB)
 		}
+		if s.next >= openingFront && s.next < seamEnd && s.sent < seamSent {
+			if s.next < seamMid {
+				size = min(size, 2*MiB)
+			} else {
+				size = min(size, 4*MiB)
+			}
+		}
+		if s.backpressure {
+			size = min(size, max(MinChunk, s.window/2))
+		}
 
 		size = max(MinSize, size/MinSize*MinSize)
 		// With little backing, keep enough ranges in flight to cover the
@@ -448,7 +495,9 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 		dwhy("window_full")
 		return false
 	}
-	if l.node.state == StateDegraded || l.node.state == StateHalfOpen || st.now.Before(l.node.drainUntil) {
+	if l.node.state == StateHalfOpen {
+		end = s.next + min(end-s.next, MinChunk)
+	} else if l.node.state == StateDegraded || st.now.Before(l.node.drainUntil) {
 		probe := max(MinSize, min(NearSize, int64(rate/max(1, st.reqRate)))/MinSize*MinSize)
 		end = s.next + min(end-s.next, probe)
 	}
@@ -483,25 +532,26 @@ func (st *schedState) start(s *schedSession, p *interval, l *schedLane, hedge, p
 		// On a slow shared line, staging a large duplicate prefix can cost
 		// several seconds. Require a body sample that a healthy reader can
 		// actually produce in one sampling interval.
-		if p.span.Lo < openingFront && st.capFill > 0 && st.readers > 0 {
+		if openingProtected(s, p) && st.capFill > 0 && st.readers > 0 {
 			share := st.capRate / float64(st.readers)
 			probeCap = min(probeCap, max(int64(ReadBuffer), int64(share*RateSample.Seconds())))
 		}
 		probeCap = min(probeCap, st.tun.GlobalResident/int64(max(1, st.lim.specs))/8)
 		lease.BodyProbe = min(lease.Span.Len(), probeCap)
 		if l.Track != TrackTCPv4 && p.span.Lo == 0 {
-			// Micro-chunk streaming takeover on the head piece for hot/primed H3:
-			// 64 KiB proves a live body while delivering fb_ms right after headers.
-			// Cold unprimed H3 must stage the full 256 KiB HeadSeed before revoking TCP.
-			if st.freshBody(l) || st.fastPrimed(l) {
+			// Micro-chunk streaming takeover on the head piece for any ready H3
+			// lane not recently measured slow: 64 KiB proves a live body while
+			// keeping fb_ms low after any idle duration; scheduler.go's slow-probe
+			// guard still protects TCP if a cold H3 crawls during the probe.
+			if st.freshBody(l) || st.fastPrimed(l) || (l.ready && !l.invalid && (l.openingRate == 0 || l.openingRate >= H3Rate/2)) {
 				lease.BodyProbe = min(lease.Span.Len(), int64(ReadBuffer))
 			} else {
 				lease.BodyProbe = lease.Span.Len()
 			}
 		} else if l.Track != TrackTCPv4 && p.span.Hi <= SmallFile && s.sent == 0 && p.hedged && !p.rescued {
 			lease.BodyProbe = lease.Span.Len()
-		} else if l.Track != TrackTCPv4 && p.span.Lo < openingFront && p.rescued && st.freshBody(l) && l.openingRate >= H3Rate/2 {
-			// Already-hot H3 rescuing a stalled <64 MiB piece needs only 64 KiB
+		} else if l.Track != TrackTCPv4 && openingProtected(s, p) && p.rescued && st.freshBody(l) && l.openingRate >= H3Rate/2 {
+			// Already-hot H3 rescuing a stalled opening/seam piece needs only 64 KiB
 			// to confirm live delivery before taking over.
 			lease.BodyProbe = min(lease.Span.Len(), int64(ReadBuffer))
 		}
@@ -864,7 +914,7 @@ func (st *schedState) grant(out *[]Effect) {
 	users := st.participantCount()
 	for i := range st.live {
 		s := st.live[(st.cursor+i)%len(st.live)]
-		if !st.canWork(s) {
+		if !st.canGrant(s) {
 			continue
 		}
 		fair := st.backingShare(s, users)
@@ -878,12 +928,24 @@ func (st *schedState) grant(out *[]Effect) {
 				}
 			}
 			service := max(RateSample, st.trackHeader(track)+st.trackP90(track))
-			reorderBudget = max(FirstReserve, int64(st.sessionRate(s, users, s.target)*service.Seconds()))
+			reorderBudget = max(FirstReserve, int64(max(float64(MinChunk), s.consumerRate)*service.Seconds()))
 		}
-		clientBudget := SeekInitial + 3*min(s.sent, fair)
+		clientBudget := SeekInitial + 2*min(s.sent, fair)
 		if !s.openRange && !s.backpressure {
-			// Fund a full wave of concurrent readers before the opening prefix closes.
-			clientBudget += fair / 4
+			// Start with a tight 32 MiB floor (16+16 MiB); widen once the client
+			// proves high-speed consumption (>= 25 MiB/s after >= 32 MiB) or on a
+			// connection-limited pool (freightFloor == 0) with no backlog.
+			pad := min(16*MiB, fair/8)
+			if s.ready-s.sent < FirstReserve && s.lastSlowWrite.IsZero() {
+				if s.sent >= 32*MiB && s.egressRate >= 25*MiB {
+					clientBudget = SeekInitial + 3*min(s.sent, fair)
+					pad = min(96*MiB, fair/4)
+				} else if st.freightFloor == 0 && st.capFill > 0 {
+					clientBudget = SeekInitial + 3*min(s.sent, fair)
+					pad = fair / 4
+				}
+			}
+			clientBudget += pad
 		}
 		prefix := s.ready
 		near := max(NearSize, int64(st.learnedRate*PermitLead.Seconds()))
@@ -1247,17 +1309,77 @@ func (st *schedState) reserveRescueLanes() {
 	}
 }
 
+func (st *schedState) longIdle() bool {
+	return st.tun.WarmFor > 0 && st.now.Sub(maxTime(st.started, st.idleSince)) >= st.tun.WarmFor
+}
+
+func (st *schedState) laneWarmScore(l *schedLane) float64 {
+	if l.retired || l.invalid || l.node.state == StateQuarantined {
+		return -1
+	}
+	rate := l.node.rate(st.tun)
+	if !l.served {
+		rate *= .85
+	}
+	if l.reserved {
+		rate *= 2
+	}
+	return rate / max(.001, l.node.delay(st.tun, l.ready, 50).Seconds())
+}
+
+func (st *schedState) isLongIdleTopH3(target *schedLane) bool {
+	if target.Track == TrackTCPv4 || !target.ready || target.retired || target.invalid {
+		return false
+	}
+	if target.node.state == StateQuarantined || target.node.state == StateDegraded || target.node.state == StateHalfOpen {
+		return false
+	}
+	targetScore := st.laneWarmScore(target)
+	better := 0
+	seenTarget := false
+	for _, l := range st.lanes {
+		if l == target {
+			seenTarget = true
+			continue
+		}
+		if l.Track != target.Track || !l.ready || l.retired || l.invalid {
+			continue
+		}
+		if l.node.state == StateQuarantined || l.node.state == StateDegraded || l.node.state == StateHalfOpen {
+			continue
+		}
+		s := st.laneWarmScore(l)
+		if s > targetScore || (s == targetScore && !seenTarget) {
+			better++
+			if better >= LongIdleH3PerTrack {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Body probes are optional, bounded public traffic. Limit each wave
 // by the measured line budget and never start one during a download.
 func (st *schedState) warmBytes(l *schedLane) int64 {
-	if st.tun.H3WarmBytes <= 0 || l.Track == TrackTCPv4 || len(st.live) > 0 || st.now.Before(st.coolUntil) {
-		return 0
-	}
-	if st.tun.WarmFor == 0 || st.tun.WarmFor > 0 && st.now.Sub(maxTime(st.started, st.idleSince)) >= st.tun.WarmFor {
+	if st.tun.H3WarmBytes <= 0 || l.Track == TrackTCPv4 || len(st.live) > 0 || st.now.Before(st.coolUntil) || st.tun.WarmFor == 0 {
 		return 0
 	}
 	if !l.lastBody.IsZero() && st.now.Sub(l.lastBody) < Keepalive {
 		return 0
+	}
+	if st.longIdle() {
+		if !st.isLongIdleTopH3(l) {
+			return 0
+		}
+		if !l.warmPrimedAt.IsZero() && st.now.Sub(l.warmPrimedAt) < LongIdleWarmPeriod {
+			return 0
+		}
+		n := min(st.tun.H3WarmBytes, MinSize)
+		if n < int64(ReadBuffer) {
+			return 0
+		}
+		return n
 	}
 	n := st.tun.H3WarmBytes
 	if st.capFill >= 3 {
@@ -1278,22 +1400,10 @@ func (st *schedState) warm(out *[]Effect) {
 		targetTCP /= 4
 		targetH3 /= 4
 	}
+	longIdle := st.longIdle()
 	ranked := append([]*schedLane(nil), st.lanes...)
 	slices.SortStableFunc(ranked, func(a, b *schedLane) int {
-		score := func(l *schedLane) float64 {
-			if l.retired || l.invalid || l.node.state == StateQuarantined {
-				return -1
-			}
-			rate := l.node.rate(st.tun)
-			if !l.served {
-				rate *= .85
-			}
-			if l.reserved {
-				rate *= 2
-			}
-			return rate / max(.001, l.node.delay(st.tun, l.ready, 50).Seconds())
-		}
-		x, y := score(a), score(b)
+		x, y := st.laneWarmScore(a), st.laneWarmScore(b)
 		if x > y {
 			return -1
 		}
@@ -1312,8 +1422,9 @@ func (st *schedState) warm(out *[]Effect) {
 				continue
 			}
 		} else {
+			topLong := longIdle && st.tun.H3WarmBytes > 0 && st.isLongIdleTopH3(l)
 			targetH3--
-			if targetH3 < 0 && !l.invalid {
+			if targetH3 < 0 && !l.invalid && !topLong {
 				continue
 			}
 		}
@@ -1343,6 +1454,6 @@ func (st *schedState) warm(out *[]Effect) {
 		l.probing = n > 0
 		l.warmBusy = true
 		l.invalid = false
-		*out = append(*out, Effect{Kind: efWarm, ID: l.ID, Rate: l.node.rate(st.tun), WarmBytes: n, Reset: reset})
+		*out = append(*out, Effect{Kind: efWarm, ID: l.ID, Rate: l.node.rate(st.tun), WarmBytes: n, SingleProbe: longIdle && n > 0, Reset: reset})
 	}
 }

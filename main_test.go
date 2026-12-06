@@ -183,14 +183,17 @@ func TestReadCoalescingAndResidentCapEndToEnd(t *testing.T) {
 
 func TestHeadDoesNotWaitForLinkAndPrefetchesOnce(t *testing.T) {
 	var linkCalls atomic.Int32
-	entered, release := make(chan struct{}), make(chan struct{})
+	entered1, entered2, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	fakeOL := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/fs/get" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"name": `bad"quote.bin`, "size": 123456, "hash_info": map[string]string{"sha256": "deadbeef"}}})
 			return
 		}
-		if linkCalls.Add(1) == 1 {
-			close(entered)
+		switch linkCalls.Add(1) {
+		case 1:
+			close(entered1)
+		case 2:
+			close(entered2)
 		}
 		<-release
 		http.Error(w, "injected link failure", 500)
@@ -214,15 +217,28 @@ func TestHeadDoesNotWaitForLinkAndPrefetchesOnce(t *testing.T) {
 		t.Fatal("HEAD blocked on link lookup")
 	}
 	select {
-	case <-entered:
+	case <-entered1:
 	case <-time.After(time.Second):
 		t.Fatal("HEAD failed to prefetch link")
 	}
+	// Repeated HEADs for the same path are deduplicated.
+	for range 3 {
+		b.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodHead, "/GoogleDrive/test.bin", nil))
+	}
+	if got := linkCalls.Load(); got != 1 {
+		t.Fatalf("same-path HEAD prefetch not deduplicated: %d", got)
+	}
+	// Concurrent HEADs for a different path are prefetched (no global 250ms drop lock) and deduplicated per path.
 	for range 3 {
 		b.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodHead, "/different.bin", nil))
 	}
-	if got := linkCalls.Load(); got != 1 {
-		t.Fatalf("prefetch not rate limited: %d", got)
+	select {
+	case <-entered2:
+	case <-time.After(time.Second):
+		t.Fatal("different-path HEAD was dropped instead of prefetched")
+	}
+	if got := linkCalls.Load(); got != 2 {
+		t.Fatalf("different-path HEAD prefetch not deduplicated: %d", got)
 	}
 }
 

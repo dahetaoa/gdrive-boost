@@ -26,6 +26,7 @@ type downloadSession struct {
 	base, size                                                                    int64 // upstream starting offset and full object size
 	spool                                                                         Spool
 	link                                                                          cachedLink // only read and replaced by the runtime loop
+	linkTokenEpoch                                                                uint64     // runtime loop only
 	etag                                                                          atomic.Value
 	writeStarted                                                                  atomic.Int64
 	perf                                                                          *PerfSession
@@ -168,8 +169,18 @@ func (d *schedulerRuntime) loop() {
 		case evTerminal:
 			delete(d.wires, e.ID)
 		case evLink:
-			if e.LinkChanged {
-				d.sessions[e.Session].link = m.link
+			if v := d.sessions[e.Session]; v != nil {
+				if e.LinkChanged {
+					v.link = m.link
+				} else if !m.link.ExpiresAt.IsZero() && m.link.ExpiresAt.After(v.link.ExpiresAt) {
+					v.link.ExpiresAt = m.link.ExpiresAt
+				}
+				if v.b != nil {
+					v.linkTokenEpoch = v.b.tokenEpoch.Load()
+				}
+				if sa := d.st.sessions[e.Session]; sa != nil {
+					sa.linkExpiresAt = v.link.ExpiresAt
+				}
 			}
 		case evDisposed:
 			close(d.sessions[e.Session].done)
@@ -209,6 +220,16 @@ func (d *schedulerRuntime) loop() {
 					s.writing = time.Time{}
 					if ns := v.writeStarted.Load(); ns > 0 {
 						s.writing = time.Unix(0, ns)
+					}
+					s.linkExpiresAt = v.link.ExpiresAt
+					if v.b != nil {
+						if ep := v.b.tokenEpoch.Load(); ep != v.linkTokenEpoch {
+							if v.b.hasNewerLink(v.reqPath, v.link) {
+								s.linkStale = true
+							} else {
+								v.linkTokenEpoch = ep
+							}
+						}
 					}
 				}
 			}
@@ -317,7 +338,11 @@ func (d *schedulerRuntime) apply(e Effect) {
 			}
 			warmRTT := time.Since(start)
 			if err == nil && e.WarmBytes > 0 {
-				for range 2 {
+				repeats := 2
+				if e.SingleProbe {
+					repeats = 1
+				}
+				for range repeats {
 					if ctx.Err() != nil {
 						break
 					}

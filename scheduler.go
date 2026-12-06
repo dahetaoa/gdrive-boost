@@ -59,9 +59,10 @@ type schedAttempt struct {
 }
 
 type schedLane struct {
-	probing     bool
-	openingRate float64
-	warmRate    float64 // measured primeWindow body rate (public Discovery; never sets trainedPrefix)
+	probing      bool
+	warmLongIdle bool
+	openingRate  float64
+	warmRate     float64 // measured primeWindow body rate (public Discovery; never sets trainedPrefix)
 	laneSpec
 	node                                  *nodeScore
 	active                                [2]*schedAttempt
@@ -105,8 +106,8 @@ type schedSession struct {
 	dupBytes, dupReserved                         int64
 	peakResident, peakAhead                       int64
 	generation                                    uint64
-	authBlocked, refreshing                       bool
-	authAt                                        time.Time
+	authBlocked, refreshing, linkStale            bool
+	authAt, linkExpiresAt, proactiveRefreshAt     time.Time
 	authRetries                                   int
 	consumerRate                                  float64
 	target                                        int
@@ -217,6 +218,7 @@ func Step(st *schedState, e Event) []Effect {
 			if l.ready {
 				if e.Result.Read > 0 {
 					l.warmPrimedAt = now
+					l.warmLongIdle = st.longIdle()
 					if e.Result.BodyTime > 0 {
 						l.warmRate = float64(e.Result.Read) / e.Result.BodyTime.Seconds()
 					}
@@ -224,6 +226,10 @@ func Step(st *schedState, e Event) []Effect {
 				l.nextWarm = now.Add(Keepalive)
 				if l.Track != TrackTCPv4 && !l.probing && st.warmBytes(l) > 0 {
 					l.nextWarm = now.Add(Check)
+				} else if l.Track != TrackTCPv4 && st.longIdle() && st.tun.H3WarmBytes > 0 && !l.warmPrimedAt.IsZero() && st.isLongIdleTopH3(l) {
+					if due := l.warmPrimedAt.Add(LongIdleWarmPeriod); due.After(now) && due.Before(l.nextWarm) {
+						l.nextWarm = due
+					}
 				}
 			} else {
 				l.nextWarm = now.Add(RetryMax)
@@ -269,13 +275,18 @@ func Step(st *schedState, e Event) []Effect {
 			if e.LinkChanged {
 				s.authBlocked = false
 				s.authRetries = 0
+				s.linkStale = false
+				s.proactiveRefreshAt = time.Time{}
 				s.generation++
 				for _, p := range s.parts {
 					p.retryAt = now
 				}
-			} else {
+			} else if s.authBlocked {
 				s.authRetries++
 				s.authAt = now.Add(retryDelay(s.authRetries, s.id))
+			} else {
+				s.linkStale = false
+				s.proactiveRefreshAt = now.Add(ProactiveRefreshCooldown)
 			}
 		}
 	case evShutdown:
@@ -338,14 +349,21 @@ func (st *schedState) consume(s *schedSession, e Event, out *[]Effect) {
 		// Measure consumer throughput only over actual downstream writes.
 		// Use the producer's timestamp, so an event waiting in the mailbox
 		// cannot look like a blocked downstream socket.
+		fastWrite := false
 		if dt := e.At.Sub(e.WritingSince); !e.WritingSince.IsZero() && dt > 0 {
+			fastWrite = dt < WriterSlow/2
 			rate := float64(delta) / dt.Seconds()
-			if dt >= WriterSlow && float64(s.ready-s.sent) >= s.egressRate*.5 {
+			buffered := float64(s.ready - s.sent)
+			if dt >= WriterSlow && (s.backpressure || buffered >= float64(FirstReserve) || buffered >= rate*.25 || (s.egressRate > 0 && buffered >= s.egressRate*.25)) {
 				s.backpressure = true
 				s.lastSlowWrite = st.now
-				s.consumerRate = blend(s.consumerRate, max(rate, s.egressRate), SampleWeight)
+				est := rate
+				if s.egressRate > 0 && s.egressRate < 2*rate {
+					est = max(rate, s.egressRate)
+				}
+				s.consumerRate = blend(s.consumerRate, est, SampleWeight)
 			}
-			if s.backpressure && dt < WriterSlow && st.now.Sub(s.lastSlowWrite) > ClientHorizon {
+			if s.backpressure && dt < WriterSlow && st.now.Sub(s.lastSlowWrite) > 2*ClientHorizon {
 				s.backpressure = false
 			}
 		}
@@ -364,8 +382,17 @@ func (st *schedState) consume(s *schedSession, e Event, out *[]Effect) {
 			s.lastReady = st.now
 		}
 		s.sent = e.To
+		if s.egressRate > 0 && !e.Waiting && !fastWrite {
+			backlog := s.sendLimit - s.sent
+			lagThresh := max(FirstReserve, int64(s.egressRate*ReadyHorizon.Seconds()))
+			if backlog >= lagThresh && (st.capRate <= 0 && backlog >= 2*FirstReserve || st.capRate > 0 && s.egressRate < st.capRate*0.6) {
+				s.backpressure = true
+				s.lastSlowWrite = st.now
+				s.consumerRate = blend(s.consumerRate, s.egressRate, SampleWeight)
+			}
+		}
 	}
-	if e.Waiting && s.backpressure && !st.readyFor(s) {
+	if e.Waiting && s.backpressure && !st.readyFor(s) && st.now.Sub(s.lastSlowWrite) > 2*ClientHorizon {
 		s.backpressure = false
 	}
 	s.waiting = e.Waiting
@@ -495,6 +522,16 @@ func (st *schedState) stopSession(s *schedSession, out *[]Effect) {
 	}
 }
 
+func (st *schedState) stopUnvalidated(s *schedSession, out *[]Effect) {
+	for _, p := range s.parts {
+		for _, id := range []uint64{p.owner, p.shadow, p.shadow2} {
+			if a := st.attempts[id]; a != nil && a.header.IsZero() {
+				st.stop(a, out)
+			}
+		}
+	}
+}
+
 func (st *schedState) fail(s *schedSession, status int, message string, out *[]Effect) {
 	if s.errStatus != 0 || s.detached {
 		return
@@ -515,7 +552,7 @@ func (st *schedState) header(a *schedAttempt, e Event, out *[]Effect) {
 	a.lane.node.observeHeader(st.now, e.TTFB, e.Reused)
 	st.dirtyStats = true
 	p := a.part
-	if a.lease.Generation != s.generation || s.authBlocked {
+	if s.errStatus != 0 || s.detached {
 		st.stop(a, out)
 		return
 	}
@@ -532,7 +569,7 @@ func (st *schedState) header(a *schedAttempt, e Event, out *[]Effect) {
 			// If a partial-probe H3 racer crawled during its 64 KiB probe while
 			// TCP is still in flight, do not revoke TCP; stop the slow H3 instead.
 			if a.lease.BodyProbe > 0 && a.lease.BodyProbe < a.lease.Span.Len() && a.lane.Track != TrackTCPv4 && old.lane.Track == TrackTCPv4 {
-				if probeTime := st.now.Sub(a.started) - e.TTFB; probeTime > 0 && float64(a.lease.BodyProbe)/probeTime.Seconds() < H3Rate/2 {
+				if probeTime := st.now.Sub(a.started) - e.TTFB; probeTime > 0 && float64(a.lease.BodyProbe)/probeTime.Seconds() < H3Rate/3 {
 					st.stop(a, out)
 					return
 				}
@@ -557,7 +594,7 @@ func (st *schedState) header(a *schedAttempt, e Event, out *[]Effect) {
 			// During a prefix body race either reader can be ahead by the
 			// time the copy qualifies. Compare both remaining transfers,
 			// including bytes the new reader still has to skip on takeover.
-			compare := p.committed >= probeEnd || p.span.Lo < openingFront
+			compare := p.committed >= probeEnd || openingProtected(s, p)
 			oldRate := old.rate
 			if !old.measuredAt.IsZero() && st.now.Sub(old.measuredAt) >= RateSample {
 				inst := float64(old.commit-old.measuredAtPos) / st.now.Sub(old.measuredAt).Seconds()
@@ -572,7 +609,13 @@ func (st *schedState) header(a *schedAttempt, e Event, out *[]Effect) {
 				return
 			}
 			st.stop(old, out)
-			old.slow = a.lane.Track == TrackTCPv4 && (old.rate > 0 && old.rate < old.lane.node.rate(st.tun)*SlowRatio || st.now.Sub(old.lastProgress) > RateSample*2)
+			peerSlow := st.peerTCPRate() * SlowRatio
+			oldWeak := old.lane.node.state == StateHalfOpen || old.lane.node.state == StateDegraded
+			poisonSlow := oldRate > 0 && oldRate < peerSlow/2 && st.now.Sub(old.header)-old.paused >= RateSample
+			old.slow = old.lane.Track == TrackTCPv4 &&
+				((a.lane.Track == TrackTCPv4 || oldWeak) &&
+					(oldRate > 0 && (oldRate < old.lane.node.rate(st.tun)*SlowRatio || (oldWeak && oldRate < peerSlow)) || st.now.Sub(old.lastProgress) > RateSample*2) ||
+					poisonSlow)
 		}
 	} else {
 		for _, sid := range []uint64{p.shadow, p.shadow2} {
@@ -664,6 +707,7 @@ func (st *schedState) finishAttempt(a *schedAttempt, e Event, out *[]Effect) {
 	if r.Connection {
 		l.openingRate = 0
 		l.warmRate = 0
+		l.warmLongIdle = false
 		l.lastBody = time.Time{}
 		l.warmPrimedAt = time.Time{}
 	}
@@ -676,7 +720,7 @@ func (st *schedState) finishAttempt(a *schedAttempt, e Event, out *[]Effect) {
 		}
 		l.node.penalizeHeader(st.now)
 	} else if a.phaseTimeout || a.slow && !redialed && l.Track == TrackTCPv4 && p.span.Lo >= st.prefixFor(s) {
-		l.node.strike(st.now)
+		st.strikeNode(l.node)
 	} else if r.Kind == resultOK && a.commit > a.lease.Span.Lo {
 		if !s.trainedPrefix || l.Track == TrackTCPv4 || p.span.Lo >= s.prefixBytes {
 			st.recordBody(a, r, redialed)
@@ -690,7 +734,7 @@ func (st *schedState) finishAttempt(a *schedAttempt, e Event, out *[]Effect) {
 			if l.node.successes == 0 {
 				l.node.penalizeHeader(st.now)
 			} else {
-				l.node.strike(st.now)
+				st.strikeNode(l.node)
 			}
 		}
 	}
@@ -739,7 +783,7 @@ func (st *schedState) finishAttempt(a *schedAttempt, e Event, out *[]Effect) {
 		if !a.canceled || a.slow || a.phaseTimeout {
 			p.retries++
 			p.retryAt = st.now.Add(retryDelay(p.retries, a.lease.ID))
-			if r.Kind == resultPath || ((a.phaseTimeout || hungHandshake || r.Dial) && p.retries == 1 && p.committed <= s.ready && st.hasAlternate(a)) {
+			if r.Kind == resultPath || (r.Kind == resultAuth && a.lease.Generation != s.generation) || ((a.phaseTimeout || hungHandshake || r.Dial) && p.retries == 1 && p.committed <= s.ready && st.hasAlternate(a)) {
 				p.retryAt = st.now
 			}
 		}
@@ -830,7 +874,7 @@ func (st *schedState) handleResult(s *schedSession, a *schedAttempt, r attemptRe
 			s.authBlocked = true
 			s.authAt = st.now
 			s.authSince = st.now
-			st.stopSession(s, out)
+			st.stopUnvalidated(s, out)
 		}
 	case resultRate:
 		if !a.started.Before(st.quotaEpoch) && !st.now.Before(st.coolUntil) && (st.quotaEpoch.IsZero() || st.now.Sub(st.quotaEpoch) >= Recover) {
@@ -872,6 +916,9 @@ func (st *schedState) onTick(out *[]Effect) {
 			continue
 		}
 		if s.authBlocked && !s.refreshing && !st.now.Before(s.authAt) {
+			s.refreshing = true
+			*out = append(*out, Effect{Kind: efRefresh, Session: s.id})
+		} else if !s.authBlocked && !s.refreshing && s.sent < s.size && (s.linkStale || (!s.linkExpiresAt.IsZero() && s.linkExpiresAt.Sub(st.now) < ProactiveRefreshLead)) && !st.now.Before(s.proactiveRefreshAt) {
 			s.refreshing = true
 			*out = append(*out, Effect{Kind: efRefresh, Session: s.id})
 		}

@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const appVersion = "v10.1"
+const appVersion = "v10.2"
 
 type (
 	TrackKind     string
@@ -211,9 +211,15 @@ type Booster struct {
 	gate                 sync.Mutex
 	closing              bool
 	oldDrivePath         atomic.Bool
-	nextHeadPrefetch     atomic.Int64
+	headPrefetchMu       sync.Mutex
+	headPrefetched       map[string]time.Time
 	dirPrefetchMu        sync.Mutex
 	dirPrefetched        map[string]time.Time
+	mountTokenMu         sync.Mutex
+	mountTokens          map[mountTokenKey]*mountTokenState
+	lastKnownLinkPath    string
+	lastOpenListLink     time.Time
+	tokenEpoch           atomic.Uint64
 	activeDLs            atomic.Int64
 	idleFreeing          atomic.Bool
 	dlSeq                atomic.Uint64
@@ -288,6 +294,9 @@ func makeBooster(cfg Config, reload bool) *Booster {
 	}
 	if cfg.H3Lanes < 1 {
 		cfg.H3Lanes = 2
+	}
+	if cfg.TCPWorkers <= 0 || cfg.TCPFile == "" {
+		t.QUICStream, t.QUICConn = quicWindows(t, true)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Booster{cfg: cfg, tun: t, ctx: ctx, cancel: cancel, apiClient: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{MaxIdleConns: 32, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second}},
@@ -390,8 +399,10 @@ func (b *Booster) reloadLoop() {
 		case <-b.ctx.Done():
 			return
 		case <-tick.C:
+			now := time.Now()
 			b.saveMemory()
-			b.refreshRecentLinks(time.Now())
+			b.refreshRecentLinks(now)
+			b.keepaliveOpenList(now)
 		}
 	}
 }
