@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -18,6 +19,11 @@ import (
 
 var errIntegrityMismatch = errors.New("upstream content-range/version mismatch")
 var errSpoolIO = errors.New("local spool io error")
+var idleFreeDelay = 8 * time.Second
+var freeOSMemory = func() {
+	runtime.GC()
+	debug.FreeOSMemory()
+}
 
 func validateUpstreamRange(resp *http.Response, reqStart, reqEnd, expectedTotalSize int64, expectedETag *atomic.Value) error {
 	if ce := strings.TrimSpace(strings.ToLower(resp.Header.Get("Content-Encoding"))); ce != "" && ce != "identity" {
@@ -239,6 +245,7 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer b.handlers.Done()
 	b.sched.send(Event{Kind: evDemand})
 	tReq := time.Now()
+	b.noteClientAccess(tReq)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	stop := context.AfterFunc(b.ctx, cancel)
@@ -284,9 +291,6 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if !mlTime.MetaHit || !mlTime.LinkHit {
-		b.prefetchDirSiblings(reqPath)
-	}
 	metaLinkMs := float64(time.Since(tReq).Microseconds()) / 1000.0
 
 	rangeHdr := r.Header.Get("Range")
@@ -303,6 +307,9 @@ func (b *Booster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
 		http.Error(w, "Range Not Satisfiable", http.StatusRequestedRangeNotSatisfiable)
 		return
+	}
+	if start == 0 {
+		b.prefetchDirSiblings(reqPath)
 	}
 	seq := b.dlSeq.Add(1)
 	dlID := fmt.Sprintf("dl-%d-%d", time.Now().UnixMilli(), seq)
@@ -345,18 +352,19 @@ func (b *Booster) serveDownload(ctx context.Context, w http.ResponseWriter, info
 		return
 	}
 	s := &downloadSession{b: b, id: id, base: info.RangeStart, size: meta.Size, reqPath: info.ReqPath, link: link, spool: spool, ctx: ctx, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	b.dlEpoch.Add(1)
 	b.activeDLs.Add(1)
+	b.idleFreeMu.Lock()
+	if b.idleTimer != nil {
+		b.idleTimer.Stop()
+		b.idleTimer = nil
+	}
+	b.idleFreeMu.Unlock()
 	var sent int64
 	defer func() {
-		if b.activeDLs.Add(-1) == 0 && sent >= SmallFile && b.idleFreeing.CompareAndSwap(false, true) {
-			if !b.runBackground(func() {
-				defer b.idleFreeing.Store(false)
-				if b.ctx.Err() == nil && b.activeDLs.Load() == 0 {
-					debug.FreeOSMemory()
-				}
-			}) {
-				b.idleFreeing.Store(false)
-			}
+		b.noteClientAccess(time.Now())
+		if b.activeDLs.Add(-1) == 0 && sent >= SmallFile {
+			b.scheduleIdleFree(b.dlEpoch.Load())
 		}
 	}()
 	s.perf = newPerfSession(b.perf, s, info)
@@ -380,6 +388,27 @@ func (b *Booster) serveDownload(ctx context.Context, w http.ResponseWriter, info
 	<-s.done
 	p := s.perf.Finish(status, message, sent)
 	b.recordMetrics(s.metrics(info, status, p))
+}
+
+func (b *Booster) scheduleIdleFree(epoch uint64) {
+	b.idleFreeMu.Lock()
+	defer b.idleFreeMu.Unlock()
+	if b.ctx.Err() != nil {
+		return
+	}
+	if b.idleTimer != nil {
+		b.idleTimer.Stop()
+	}
+	b.idleTimer = time.AfterFunc(idleFreeDelay, func() {
+		if b.ctx.Err() != nil || b.activeDLs.Load() != 0 || b.dlEpoch.Load() != epoch {
+			return
+		}
+		b.runBackground(func() {
+			if b.ctx.Err() == nil && b.activeDLs.Load() == 0 && b.dlEpoch.Load() == epoch {
+				freeOSMemory()
+			}
+		})
+	})
 }
 
 func (s *downloadSession) stream(w http.ResponseWriter, rc *http.ResponseController, info PerfRequestInfo, meta cachedMeta) (sent, reclaimed int64, status, message string) {

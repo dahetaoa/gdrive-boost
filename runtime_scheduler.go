@@ -26,7 +26,6 @@ type downloadSession struct {
 	base, size                                                                    int64 // upstream starting offset and full object size
 	spool                                                                         Spool
 	link                                                                          cachedLink // only read and replaced by the runtime loop
-	linkTokenEpoch                                                                uint64     // runtime loop only
 	etag                                                                          atomic.Value
 	writeStarted                                                                  atomic.Int64
 	perf                                                                          *PerfSession
@@ -175,9 +174,6 @@ func (d *schedulerRuntime) loop() {
 				} else if !m.link.ExpiresAt.IsZero() && m.link.ExpiresAt.After(v.link.ExpiresAt) {
 					v.link.ExpiresAt = m.link.ExpiresAt
 				}
-				if v.b != nil {
-					v.linkTokenEpoch = v.b.tokenEpoch.Load()
-				}
 				if sa := d.st.sessions[e.Session]; sa != nil {
 					sa.linkExpiresAt = v.link.ExpiresAt
 				}
@@ -222,19 +218,10 @@ func (d *schedulerRuntime) loop() {
 						s.writing = time.Unix(0, ns)
 					}
 					s.linkExpiresAt = v.link.ExpiresAt
-					if v.b != nil {
-						if ep := v.b.tokenEpoch.Load(); ep != v.linkTokenEpoch {
-							if v.b.hasNewerLink(v.reqPath, v.link) {
-								s.linkStale = true
-							} else {
-								v.linkTokenEpoch = ep
-							}
-						}
-					}
 				}
 			}
 		}
-		d.st.specClosed, d.st.coolUntil = d.wireBudget.pressure(time.Now(), d.st.coolUntil)
+		d.st.specClosed, d.st.rescueClosed, d.st.coolUntil = d.wireBudget.pressure(time.Now(), d.st.coolUntil)
 		effects := Step(d.st, e)
 		if e.Kind == evTick {
 			d.traceTick()
@@ -338,11 +325,7 @@ func (d *schedulerRuntime) apply(e Effect) {
 			}
 			warmRTT := time.Since(start)
 			if err == nil && e.WarmBytes > 0 {
-				repeats := 2
-				if e.SingleProbe {
-					repeats = 1
-				}
-				for range repeats {
+				for range 2 {
 					if ctx.Err() != nil {
 						break
 					}

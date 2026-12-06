@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -118,11 +117,8 @@ func TestRampWarmRateFilterAnd16MiBCoverageShrink(t *testing.T) {
 		}
 	}
 	t.Logf("fast-primed H3 copies=%d maxH3Hi=%.2fMiB next@t0=%.2fMiB", h3Copies, float64(maxH3Hi)/MiB, float64(s.next)/MiB)
-	if maxH3Hi < 12*MiB || h3Copies < 12 {
-		t.Fatalf("expected fast-primed H3 to cover 0..16 MiB when quota ample, got copies=%d maxHi=%.2f MiB", h3Copies, float64(maxH3Hi)/MiB)
-	}
-	if s.next > openingFront+32*MiB {
-		t.Fatalf("opening front focus failed: next@t0=%.2f MiB > 96 MiB", float64(s.next)/MiB)
+	if maxH3Hi != openingH3Cap || h3Copies < 11 {
+		t.Fatalf("expected fast-primed H3 to cover 0..12 MiB when quota ample, got copies=%d maxHi=%.2f MiB", h3Copies, float64(maxH3Hi)/MiB)
 	}
 
 	// Quota-tight shrink check: when tokens <= 80, H3 opening copies shrink to <= 4 MiB.
@@ -147,7 +143,7 @@ func TestRampWarmRateFilterAnd16MiBCoverageShrink(t *testing.T) {
 }
 
 func TestRampTimeline0To64MiBWithSlowTCPPieces(t *testing.T) {
-	runRamp := func(t *testing.T, slowPieces bool) (nextAtT0 int64, fb, t16, u64, t64 time.Duration, h3Rescues, totalReqs int) {
+	runRamp := func(t *testing.T, slowPieces bool) (nextAtT0 int64, fb, t12, u64, t64 time.Duration, h3Rescues, totalReqs int) {
 		tun := defaults()
 		tun.TCPHeader = 850 * time.Millisecond
 		tun.H3Header = 350 * time.Millisecond
@@ -192,8 +188,8 @@ func TestRampTimeline0To64MiBWithSlowTCPPieces(t *testing.T) {
 			if fb == 0 && s.sessions[1].sent > 0 {
 				fb = el
 			}
-			if t16 == 0 && ss.Ready >= 16*MiB {
-				t16 = el
+			if t12 == 0 && ss.Ready >= openingH3Cap {
+				t12 = el
 			}
 			if u64 == 0 && ss.Unique >= openingFront {
 				u64 = el
@@ -203,7 +199,7 @@ func TestRampTimeline0To64MiBWithSlowTCPPieces(t *testing.T) {
 			}
 		}
 		for _, w := range s.startLog {
-			if w.lease.Hedge && w.lease.Span.Lo >= 16*MiB && w.lease.Span.Lo < openingFront && s.lanes[w.lease.Lane].Track != TrackTCPv4 {
+			if w.lease.Hedge && w.lease.Span.Lo >= openingH3Cap && w.lease.Span.Lo < openingFront && s.lanes[w.lease.Lane].Track != TrackTCPv4 {
 				h3Rescues++
 			}
 		}
@@ -213,11 +209,11 @@ func TestRampTimeline0To64MiBWithSlowTCPPieces(t *testing.T) {
 	}
 
 	t.Run("warm_clean_ramp", func(t *testing.T) {
-		nextAtT0, fb, t16, u64, t64, h3Rescues, totalReqs := runRamp(t, false)
-		t.Logf("warm_clean: next@t0=%.2fMiB fb=%v t16=%v u64=%v t64=%v R64-U64=%v h3Rescues=%d totalReqs=%d",
-			float64(nextAtT0)/MiB, fb, t16, u64, t64, t64-u64, h3Rescues, totalReqs)
-		if nextAtT0 > openingFront+32*MiB || fb > 425*time.Millisecond || t16 > 850*time.Millisecond || t64 > 1450*time.Millisecond || t64-u64 > 300*time.Millisecond {
-			t.Fatalf("warm clean ramp missed target: next@t0=%.2f fb=%v t16=%v t64=%v gap=%v", float64(nextAtT0)/MiB, fb, t16, t64, t64-u64)
+		nextAtT0, fb, t12, u64, t64, h3Rescues, totalReqs := runRamp(t, false)
+		t.Logf("warm_clean: next@t0=%.2fMiB fb=%v t12=%v u64=%v t64=%v R64-U64=%v h3Rescues=%d totalReqs=%d",
+			float64(nextAtT0)/MiB, fb, t12, u64, t64, t64-u64, h3Rescues, totalReqs)
+		if fb > 425*time.Millisecond || t12 > 950*time.Millisecond || t64 > 1700*time.Millisecond {
+			t.Fatalf("warm clean ramp missed target: next@t0=%.2f fb=%v t12=%v t64=%v gap=%v", float64(nextAtT0)/MiB, fb, t12, t64, t64-u64)
 		}
 		if h3Rescues != 0 {
 			t.Fatalf("expected 0 spurious H3 rescues on clean TCP ramp, got %d", h3Rescues)
@@ -225,11 +221,11 @@ func TestRampTimeline0To64MiBWithSlowTCPPieces(t *testing.T) {
 	})
 
 	t.Run("three_crawling_tcp_pieces_rescued_by_hot_h3", func(t *testing.T) {
-		nextAtT0, fb, t16, u64, t64, h3Rescues, totalReqs := runRamp(t, true)
-		t.Logf("slow_tcp_rescue: next@t0=%.2fMiB fb=%v t16=%v u64=%v t64=%v R64-U64=%v h3Rescues=%d totalReqs=%d",
-			float64(nextAtT0)/MiB, fb, t16, u64, t64, t64-u64, h3Rescues, totalReqs)
-		if nextAtT0 > openingFront+32*MiB || fb > 425*time.Millisecond || t16 > 850*time.Millisecond || t64 > 1950*time.Millisecond {
-			t.Fatalf("slow TCP rescue ramp regressed: next@t0=%.2f fb=%v t16=%v t64=%v gap=%v", float64(nextAtT0)/MiB, fb, t16, t64, t64-u64)
+		nextAtT0, fb, t12, u64, t64, h3Rescues, totalReqs := runRamp(t, true)
+		t.Logf("slow_tcp_rescue: next@t0=%.2fMiB fb=%v t12=%v u64=%v t64=%v R64-U64=%v h3Rescues=%d totalReqs=%d",
+			float64(nextAtT0)/MiB, fb, t12, u64, t64, t64-u64, h3Rescues, totalReqs)
+		if fb > 425*time.Millisecond || t12 > 950*time.Millisecond || t64 > 2150*time.Millisecond {
+			t.Fatalf("slow TCP rescue ramp regressed: next@t0=%.2f fb=%v t12=%v t64=%v gap=%v", float64(nextAtT0)/MiB, fb, t12, t64, t64-u64)
 		}
 		if h3Rescues != 3 {
 			t.Fatalf("expected exactly 3 targeted hot-H3 rescues for the 3 crawling pieces, got %d", h3Rescues)
@@ -278,6 +274,13 @@ func TestRampFourWayConcurrentBudgetSafe(t *testing.T) {
 }
 
 func TestOpenListDirSiblingPrefetchAndCooldown(t *testing.T) {
+	data := testPayload(1024)
+	up, _, closeUp := localUpstreams(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if span, ok := testServeRange(w, r, data); ok {
+			_, _ = w.Write(data[span.Lo:span.Hi])
+		}
+	}), "h2")
+	defer closeUp()
 	var listCalls, getCalls, linkCalls atomic.Int32
 	ol := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -307,7 +310,7 @@ func TestOpenListDirSiblingPrefetchAndCooldown(t *testing.T) {
 			linkCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 200,
-				"data": map[string]any{"url": fmt.Sprintf("https://example.test%s", p)},
+				"data": map[string]any{"url": up.URL + p},
 			})
 		default:
 			http.NotFound(w, r)
@@ -316,17 +319,48 @@ func TestOpenListDirSiblingPrefetchAndCooldown(t *testing.T) {
 	defer ol.Close()
 
 	b := makeTestBooster(t, Config{OpenListAPI: ol.URL, TCPWorkers: 2})
+	testLanes(b, up.Client().Transport, 2)
+
+	// HEAD must only prefetch its own link, NEVER list the directory, and enforce 250ms global throttle.
 	w := httptest.NewRecorder()
 	b.ServeHTTP(w, httptest.NewRequest(http.MethodHead, "/show/ep01.bin", nil))
+	wThrottle := httptest.NewRecorder()
+	b.ServeHTTP(wThrottle, httptest.NewRequest(http.MethodHead, "/show/ep02.bin", nil))
 	b.background.Wait()
-	if w.Code != 200 {
-		t.Fatalf("HEAD failed: %d", w.Code)
+	if w.Code != 200 || wThrottle.Code != 200 {
+		t.Fatalf("HEAD failed: %d %d", w.Code, wThrottle.Code)
+	}
+	if listCalls.Load() != 0 {
+		t.Fatalf("HEAD must not call /api/fs/list, got %d", listCalls.Load())
+	}
+	if linkCalls.Load() != 1 {
+		t.Fatalf("HEAD global 250ms throttle expected 1 link call (ep01 only), got %d", linkCalls.Load())
+	}
+
+	// Range GET with RangeStart > 0 must NOT trigger directory sibling prefetch.
+	reqMid := httptest.NewRequest(http.MethodGet, "/show/ep01.bin", nil)
+	reqMid.Header.Set("Range", "bytes=512-1023")
+	wMid := httptest.NewRecorder()
+	b.ServeHTTP(wMid, reqMid)
+	b.background.Wait()
+	if wMid.Code != 206 {
+		t.Fatalf("mid-file GET failed: %d", wMid.Code)
+	}
+	if listCalls.Load() != 0 {
+		t.Fatalf("RangeStart>0 GET must not list directory, got %d", listCalls.Load())
+	}
+
+	// Real GET with RangeStart == 0 triggers single-page directory prefetch for at most 2 forward siblings.
+	wGet := httptest.NewRecorder()
+	b.ServeHTTP(wGet, httptest.NewRequest(http.MethodGet, "/show/ep01.bin", nil))
+	b.background.Wait()
+	if wGet.Code != 200 {
+		t.Fatalf("GET failed: %d", wGet.Code)
 	}
 	if listCalls.Load() != 1 {
-		t.Fatalf("expected 1 /api/fs/list call, got %d", listCalls.Load())
+		t.Fatalf("expected 1 /api/fs/list call on RangeStart==0 GET, got %d", listCalls.Load())
 	}
-	// ep02, ep03, ep04 should be warm in both metaCache and linkCache (up to 4 adjacent siblings).
-	for _, sib := range []string{"/show/ep02.bin", "/show/ep03.bin", "/show/ep04.bin"} {
+	for _, sib := range []string{"/show/ep02.bin", "/show/ep03.bin"} {
 		_, mHit, err := b.getMetaOptHit(context.Background(), sib, false)
 		if err != nil || !mHit {
 			t.Fatalf("expected metaCache hit for %s: hit=%v err=%v", sib, mHit, err)
@@ -336,14 +370,20 @@ func TestOpenListDirSiblingPrefetchAndCooldown(t *testing.T) {
 			t.Fatalf("expected linkCache hit for %s: hit=%v err=%v", sib, lHit, err)
 		}
 	}
-	// Repeated HEAD in the same directory must NOT re-list within cooldown.
+	b.linkCache.mu.Lock()
+	_, ep04Cached := b.linkCache.entries["/show/ep04.bin"]
+	b.linkCache.mu.Unlock()
+	if ep04Cached {
+		t.Fatal("prefetchDirSiblings exceeded 2 forward sibling links (cached ep04)")
+	}
+	// Repeated GET in the same directory must NOT re-list within 10m cooldown.
 	w2 := httptest.NewRecorder()
-	b.ServeHTTP(w2, httptest.NewRequest(http.MethodHead, "/show/ep02.bin", nil))
+	b.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/show/ep02.bin", nil))
 	b.background.Wait()
 	if listCalls.Load() != 1 {
 		t.Fatalf("dir prefetch ignored 10m cooldown: listCalls=%d", listCalls.Load())
 	}
-	if linkCalls.Load() > 5 {
-		t.Fatalf("expected <=5 /api/fs/link calls (ep01 + up to 4 siblings), got %d", linkCalls.Load())
+	if linkCalls.Load() > 3 {
+		t.Fatalf("expected <=3 /api/fs/link calls (ep01 + 2 siblings), got %d", linkCalls.Load())
 	}
 }

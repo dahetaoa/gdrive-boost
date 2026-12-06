@@ -51,7 +51,7 @@ func (st *schedState) watchAttempts(out *[]Effect) {
 				mark(rescueNotEligible)
 				continue
 			}
-			if a.awaitingWire || st.now.Before(st.coolUntil) || st.specClosed {
+			if a.awaitingWire || st.now.Before(st.coolUntil) || (st.specClosed && (!frontier || st.rescueClosed)) {
 				if !a.awaitingWire {
 					mark(rescueNoSlotOrToken)
 				}

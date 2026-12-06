@@ -124,7 +124,6 @@ const (
 
 type Effect struct {
 	WarmBytes   int64
-	SingleProbe bool
 	Kind        effectKind
 	Lease       Lease
 	ID, Session uint64

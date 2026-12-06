@@ -158,8 +158,8 @@ func (l *wireLane) dialH3(ctx context.Context, origin string) (*wireConn, error)
 	if tc.ServerName == "" {
 		tc.ServerName = host
 	}
-	initStream := min(l.tun.QUICStream, max(uint64(256<<10), l.tun.QUICStream/2))
-	initConn := min(l.tun.QUICConn, max(uint64(512<<10), l.tun.QUICConn/2))
+	initStream := min(l.tun.QUICStream, max(uint64(256<<10), l.tun.QUICStream/4))
+	initConn := min(l.tun.QUICConn, max(uint64(512<<10), l.tun.QUICConn/4))
 	cfg := &quic.Config{HandshakeIdleTimeout: DialTimeout, MaxIdleTimeout: 3 * Keepalive, KeepAlivePeriod: Keepalive, TokenStore: l.endpoint.tokens,
 		InitialStreamReceiveWindow: initStream, MaxStreamReceiveWindow: l.tun.QUICStream,
 		InitialConnectionReceiveWindow: initConn, MaxConnectionReceiveWindow: l.tun.QUICConn,
@@ -236,18 +236,9 @@ func tlsOrigin(req *http.Request) string {
 
 func receiveWindow(t Tunables, rate float64, rtt time.Duration) int {
 	if rtt <= 0 || rate <= 0 {
-		return t.H2Floor
+		return max(t.H2Floor, min(t.H2Stream, 2*MiB))
 	}
 	return max(t.H2Floor, min(t.H2Stream, int(2*rate*rtt.Seconds())))
-}
-
-func quicWindows(t Tunables, h3Only bool) (stream, conn uint64) {
-	stream, conn = t.QUICStream, t.QUICConn
-	if h3Only {
-		stream = max(stream, min(uint64(3*MiB), stream*2))
-		conn = max(conn, min(uint64(6*MiB), conn*2))
-	}
-	return stream, conn
 }
 
 // Only warm packets and real Range requests use this pool. Warm requests do
@@ -259,8 +250,6 @@ func laneRoster(config Config, t Tunables, files map[TrackKind][]string, buses m
 		k := nodeKey{l.Track, l.IP}
 		old[k] = append(old[k], l)
 	}
-	h3Only := config.TCPWorkers <= 0 || len(files[TrackTCPv4]) == 0
-	t.QUICStream, t.QUICConn = quicWindows(t, h3Only)
 	for _, tr := range []TrackKind{TrackTCPv4, TrackH3v6, TrackH3v4} {
 		ips := files[tr]
 		if len(ips) == 0 {
@@ -280,7 +269,6 @@ func laneRoster(config Config, t Tunables, files map[TrackKind][]string, buses m
 			prior := old[k]
 			layer := i / len(ips)
 			if layer < len(prior) {
-				prior[layer].tun.QUICStream, prior[layer].tun.QUICConn = t.QUICStream, t.QUICConn
 				out = append(out, prior[layer])
 				continue
 			}

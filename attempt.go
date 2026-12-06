@@ -96,6 +96,9 @@ func (d *schedulerRuntime) attempt(a *activeWire, link cachedLink) {
 	a.waitingBudget.Store(true)
 	err = a.lane.budget.waitFor(a.ctx, s.id, a.lease.Span.Lo, func() wirePriority {
 		if a.lease.Hedge {
+			if a.lease.Span.Lo <= s.view().Ready {
+				return wireRescue
+			}
 			return wireSpec
 		}
 		if a.lease.Span.Lo <= s.view().Ready {

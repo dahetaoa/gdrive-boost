@@ -90,7 +90,7 @@ func TestSpeculativeCutoff(t *testing.T) {
 	if wait, err := b.admitLocked(now, wireHead); wait != 0 || err != nil {
 		t.Fatal(wait, err)
 	}
-	if closed, _ := b.pressure(now.Add(time.Minute), time.Time{}); closed {
+	if closed, _, _ := b.pressure(now.Add(time.Minute), time.Time{}); closed {
 		t.Fatal("expired quota still closes speculation")
 	}
 }

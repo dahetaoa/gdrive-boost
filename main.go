@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const appVersion = "v10.2"
+const appVersion = "v10.3"
 
 type (
 	TrackKind     string
@@ -211,18 +211,22 @@ type Booster struct {
 	gate                 sync.Mutex
 	closing              bool
 	oldDrivePath         atomic.Bool
-	headPrefetchMu       sync.Mutex
-	headPrefetched       map[string]time.Time
-	dirPrefetchMu        sync.Mutex
-	dirPrefetched        map[string]time.Time
-	mountTokenMu         sync.Mutex
-	mountTokens          map[mountTokenKey]*mountTokenState
-	lastKnownLinkPath    string
-	lastOpenListLink     time.Time
-	tokenEpoch           atomic.Uint64
-	activeDLs            atomic.Int64
-	idleFreeing          atomic.Bool
-	dlSeq                atomic.Uint64
+	headPrefetchMu    sync.Mutex
+	headPrefetchAt    time.Time
+	headPrefetched    map[string]time.Time
+	dirPrefetchMu     sync.Mutex
+	dirPrefetched     map[string]time.Time
+	keepaliveMu       sync.Mutex
+	lastKnownLinkPath string
+	lastOpenListLink  time.Time
+	lastClientAccess  time.Time
+	keepaliveNext     time.Time
+	keepaliveFails    int
+	activeDLs         atomic.Int64
+	dlEpoch           atomic.Uint64
+	idleFreeMu        sync.Mutex
+	idleTimer         *time.Timer
+	dlSeq             atomic.Uint64
 	metricsMu            sync.Mutex
 	recentMetrics        []DownloadMetrics
 	perf                 *PerfLogger
@@ -239,16 +243,16 @@ func makeBooster(cfg Config, reload bool) *Booster {
 	}
 	if mem := memoryLimit(); mem > 0 && mem <= SmallHost {
 		t.H3WarmBytes = 0
-		t.H2Floor /= 2
-		t.H2Stream /= 2
-		t.TCPClamp /= 2
+		t.H2Floor = max(MiB, t.H2Floor/2)
+		t.H2Stream = max(MiB, t.H2Stream/2)
+		t.TCPClamp = max(MiB, t.TCPClamp/2)
 		t.Resident = SmallResident
 		t.GlobalResident = SmallGlobal
 		t.StartupSlots = SmallStartup
 		t.GlobalResident = min(t.GlobalResident, max(2*spoolBlock, mem/5))
 		t.Resident = min(t.Resident, t.GlobalResident)
-		t.QUICStream /= 2
-		t.QUICConn /= 2
+		t.QUICStream = max(uint64(MiB), t.QUICStream/2)
+		t.QUICConn = max(uint64(2*MiB), t.QUICConn/2)
 		if cfg.MaxSlots <= 0 {
 			cfg.MaxSlots = 112
 		}
@@ -295,9 +299,6 @@ func makeBooster(cfg Config, reload bool) *Booster {
 	if cfg.H3Lanes < 1 {
 		cfg.H3Lanes = 2
 	}
-	if cfg.TCPWorkers <= 0 || cfg.TCPFile == "" {
-		t.QUICStream, t.QUICConn = quicWindows(t, true)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Booster{cfg: cfg, tun: t, ctx: ctx, cancel: cancel, apiClient: &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{MaxIdleConns: 32, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second}},
 		buses:     map[TrackKind]*sharedUDPBus{TrackH3v4: {proto: "udp4", bind: &net.UDPAddr{IP: net.IPv4zero}}, TrackH3v6: {proto: "udp6", bind: &net.UDPAddr{IP: net.IPv6zero}}},
@@ -335,6 +336,12 @@ func (b *Booster) Close() {
 		b.cancel()
 		b.gate.Unlock()
 		b.handlers.Wait()
+		b.idleFreeMu.Lock()
+		if b.idleTimer != nil {
+			b.idleTimer.Stop()
+			b.idleTimer = nil
+		}
+		b.idleFreeMu.Unlock()
 		b.background.Wait()
 		b.sched.close()
 		b.saveMemory()
@@ -498,14 +505,17 @@ func main() {
 	if *rate <= 0 || math.IsNaN(*rate) || math.IsInf(*rate, 0) || *stall <= 0 || math.IsNaN(*perfCref) || math.IsInf(*perfCref, 0) || *perfCref < 0 {
 		log.Fatal("invalid -req-rate, -stall-abort or -perf-cref-mibs")
 	}
+	booster := newBooster(cfg)
 	// Apply a host/cgroup-aware ceiling even when the example unit is
 	// installed unchanged on a small machine. Respect a lower operator limit.
-	heapLimit := int64(128 * MiB)
-	if m := memoryLimit(); m > 0 {
-		heapLimit = min(heapLimit, m/4)
+	// Skip the 144 MiB cap when falling back to heap-backed spools.
+	if booster.spool.Mode != "heap-blocks" {
+		heapLimit := int64(144 * MiB)
+		if m := memoryLimit(); m > 0 {
+			heapLimit = min(heapLimit, m/4)
+		}
+		debug.SetMemoryLimit(min(heapLimit, debug.SetMemoryLimit(-1)))
 	}
-	debug.SetMemoryLimit(min(heapLimit, debug.SetMemoryLimit(-1)))
-	booster := newBooster(cfg)
 	srv := &http.Server{Addr: cfg.Listen, Handler: booster, ReadHeaderTimeout: 10 * time.Second,
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			setUnsentLimit(conn, int(WriteBatch))

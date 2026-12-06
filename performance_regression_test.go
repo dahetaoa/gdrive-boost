@@ -144,7 +144,7 @@ func TestHTTP2WindowAdaptsToBandwidthDelayProduct(t *testing.T) {
 		rtt  time.Duration
 		want int
 	}{
-		{5 * MiB, 0, tun.H2Floor},
+		{5 * MiB, 0, 2 * MiB},
 		{6 * MiB, 125 * time.Millisecond, 1536 << 10},
 		{25 * MiB, 200 * time.Millisecond, tun.H2Stream},
 	} {

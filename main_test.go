@@ -228,14 +228,20 @@ func TestHeadDoesNotWaitForLinkAndPrefetchesOnce(t *testing.T) {
 	if got := linkCalls.Load(); got != 1 {
 		t.Fatalf("same-path HEAD prefetch not deduplicated: %d", got)
 	}
-	// Concurrent HEADs for a different path are prefetched (no global 250ms drop lock) and deduplicated per path.
+	// Immediate different-path HEAD within HeadPrefetchInterval (250ms) is globally throttled.
+	b.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodHead, "/different.bin", nil))
+	if got := linkCalls.Load(); got != 1 {
+		t.Fatalf("HEAD global 250ms throttle failed: linkCalls=%d", got)
+	}
+	// After HeadPrefetchInterval, a different path is prefetched and deduplicated per path.
+	time.Sleep(HeadPrefetchInterval + 20*time.Millisecond)
 	for range 3 {
 		b.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodHead, "/different.bin", nil))
 	}
 	select {
 	case <-entered2:
 	case <-time.After(time.Second):
-		t.Fatal("different-path HEAD was dropped instead of prefetched")
+		t.Fatal("different-path HEAD was not prefetched after throttle window")
 	}
 	if got := linkCalls.Load(); got != 2 {
 		t.Fatalf("different-path HEAD prefetch not deduplicated: %d", got)

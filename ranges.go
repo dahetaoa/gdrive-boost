@@ -71,7 +71,7 @@ func (st *schedState) choose(s *schedSession, p *interval, pos int64, hedge, bac
 		if initial && !hedge && s.activeH3 >= st.tun.StartupH3 && l.Track != TrackTCPv4 && tcpFree {
 			continue
 		}
-		if !hedge && !(head && p != nil && p.retries > 0) && !st.underTrackCap(s, l.Track) {
+		if !hedge && !(head && p != nil) && !st.underTrackCap(s, l.Track) {
 			continue
 		}
 		if l.reserved && !hedge && p == nil {
@@ -308,12 +308,83 @@ func (st *schedState) dispatch(out *[]Effect) {
 			}
 		}
 		if !allocated {
-			return
+			break
+		}
+	}
+	if st.active >= st.lim.slots && st.tokens >= 1 {
+		for i := range st.live {
+			s := st.live[(st.cursor+i)%len(st.live)]
+			if st.canWork(s) && st.ownerlessHead(s) != nil {
+				st.reclaimForHead(s, out)
+				return
+			}
 		}
 	}
 }
 
+func (st *schedState) ownerlessHead(s *schedSession) *interval {
+	for _, p := range s.parts {
+		if p.span.Lo > s.ready {
+			break
+		}
+		if p.owner == 0 && !p.hasShadow() && p.committed < p.span.Hi && p.committed <= s.ready && !st.now.Before(p.retryAt) {
+			return p
+		}
+	}
+	return nil
+}
+
+func (st *schedState) reclaimForHead(s *schedSession, out *[]Effect) {
+	if !s.preemptAt.IsZero() && st.now.Sub(s.preemptAt) < MinSilence {
+		return
+	}
+	var victim *schedAttempt
+	var bestDist int64
+	victimUnconsumed := false
+	scan := func(sess *schedSession) {
+		for i := len(sess.parts) - 1; i >= 0; i-- {
+			p := sess.parts[i]
+			dist := p.span.Lo - sess.ready
+			if dist <= NearSize {
+				break
+			}
+			a := st.attempts[p.owner]
+			if a == nil || a.canceled || a.lane.h1 || a.lane.active[1] != nil || a.commit >= a.stop {
+				continue
+			}
+			unconsumed := a.commit == a.lease.Span.Lo
+			paused := !a.header.IsZero() && a.grant == a.commit
+			if !unconsumed && !paused {
+				continue
+			}
+			if victim == nil || (unconsumed && !victimUnconsumed) || (unconsumed == victimUnconsumed && dist > bestDist) {
+				victim, bestDist, victimUnconsumed = a, dist, unconsumed
+			}
+		}
+	}
+	scan(s)
+	if victim == nil {
+		for _, other := range st.live {
+			if other != s {
+				scan(other)
+			}
+		}
+	}
+	if victim != nil {
+		victim.lane.reserved = true
+		victim.lane.reservedUntil = st.now.Add(max(time.Second, st.trackHeader(victim.lane.Track)))
+		s.preemptAt = st.now
+		st.stop(victim, out)
+	}
+}
+
 func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) bool {
+	if p := st.ownerlessHead(s); p != nil {
+		if l := st.choose(s, p, p.committed, false, false, ""); l != nil {
+			st.start(s, p, l, false, false, out)
+			return true
+		}
+	}
 	if s.next > 0 && st.reqRate >= 2 && st.reqRate == st.tun.ReqRate && st.tokens < 2 {
 		return false
 	}
@@ -359,16 +430,6 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 	if s.next >= openingFront && st.now.Before(s.opened.Add(st.tun.TailDelay)) {
 		return false
 	}
-	focusWindow := max(openingFocusWindow, st.trackHeader(TrackTCPv4)+250*time.Millisecond)
-	frontFocus := s.size > openingFront && s.ready < openingFront && st.now.Sub(s.opened) < focusWindow
-	var frontCap int64
-	if frontFocus {
-		frontCap = max(openingFront+32*MiB, s.ready+openingFront)
-		if s.next >= frontCap {
-			dwhy("opening_focus")
-			return false
-		}
-	}
 	// First try to occupy distinct lanes. A second stream does not let us
 	// exceed the per-session body concurrency target.
 	idleCount := 0
@@ -404,10 +465,10 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 	if s.openRange || s.backpressure {
 		s.window = baseWindow
 	}
-	endLimit := s.sent + min(s.window, s.size-s.sent)
-	if frontFocus {
-		endLimit = min(endLimit, frontCap)
+	if !s.openRange && !s.backpressure && s.sent > 0 && s.sent < 64*MiB && s.slowWrites > 0 {
+		s.window = min(s.window, 64*MiB+s.sent)
 	}
+	endLimit := s.sent + min(s.window, s.size-s.sent)
 	size := min(s.size, HeadSeed)
 	if s.size <= SmallFile && s.size > SmallSingle && s.next > 0 {
 		// Leave room in the opening request burst for hedges and for peers.
@@ -437,15 +498,8 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 			fanout := int64(max(2, min(len(st.lanes)/4, st.tun.StartupSlots/4)))
 			size = min(size, max(MinChunk, s.next/min(6, fanout)))
 		}
-		if frontFocus {
+		if s.next >= openingFront && s.next < seamEnd && s.sent < openingFront {
 			size = min(size, 4*MiB)
-		}
-		if s.next >= openingFront && s.next < seamEnd && s.sent < seamSent {
-			if s.next < seamMid {
-				size = min(size, 2*MiB)
-			} else {
-				size = min(size, 4*MiB)
-			}
 		}
 		if s.backpressure {
 			size = min(size, max(MinChunk, s.window/2))
@@ -496,7 +550,7 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 		return false
 	}
 	if l.node.state == StateHalfOpen {
-		end = s.next + min(end-s.next, MinChunk)
+		end = s.next + min(end-s.next, NearSize)
 	} else if l.node.state == StateDegraded || st.now.Before(l.node.drainUntil) {
 		probe := max(MinSize, min(NearSize, int64(rate/max(1, st.reqRate)))/MinSize*MinSize)
 		end = s.next + min(end-s.next, probe)
@@ -509,7 +563,7 @@ func (st *schedState) dispatchOne(s *schedSession, users int, out *[]Effect) boo
 		s.coldTCP++
 	}
 	st.start(s, p, l, false, false, out)
-	if l.Track == TrackTCPv4 && p.span.Lo < SmallFile {
+	if l.Track == TrackTCPv4 && p.span.Lo < openingH3Cap {
 		st.openingCopy(s, p, out)
 	}
 	return true
@@ -624,7 +678,7 @@ func (st *schedState) readAhead(s *schedSession, users int) int64 {
 		}
 	}
 	seconds := header.Seconds()
-	if s.activeTCP > 0 && !st.hasTrack(TrackH3v4) {
+	if s.activeTCP > 0 && !st.hasTrack(TrackH3v4) && !st.hasTrack(TrackH3v6) {
 		seconds += st.trackP90(TrackTCPv4).Seconds()
 	}
 	return int64(st.sessionRate(s, users, max(1, s.target)) * seconds * max(1, st.readScale))
@@ -643,7 +697,7 @@ func (st *schedState) repairHorizon() time.Duration {
 
 func (st *schedState) hasTrack(track TrackKind) bool {
 	for _, l := range st.lanes {
-		if !l.retired && (l.Track == TrackTCPv4) == (track == TrackTCPv4) && l.node.state != StateQuarantined {
+		if !l.retired && l.Track == track && l.node.state != StateQuarantined {
 			return true
 		}
 	}
@@ -680,7 +734,7 @@ func (st *schedState) startupPrefix() int64 {
 	if st.hasTrack(TrackTCPv4) {
 		return HeadSeed
 	}
-	return st.tun.PrefixMax
+	return min(st.tun.PrefixMax, 8*MiB)
 }
 func (st *schedState) hasUsableTCP() bool {
 	for _, l := range st.lanes {
@@ -711,8 +765,16 @@ func (st *schedState) hasHealthyPrefixTCP(slow *schedLane, needPool bool) bool {
 // bodies and observed extra requests. Each connection supplies its own rate.
 func (st *schedState) cruiseSize(l *schedLane, s *schedSession) int64 {
 	amp := max(1.0, float64(s.attempts)/float64(max(1, int64(s.chunks)-s.splits)))
-	seconds := max(DefaultDuration, float64(st.readers)*amp/st.reqRate)
-	return max(MinChunk, min(MaxSize, int64(st.laneRate(l)*seconds)))
+	activeReaders := st.readers
+	if !st.hasTrack(TrackTCPv4) {
+		activeReaders = max(st.readers, st.readerTarget)
+	}
+	seconds := max(DefaultDuration, float64(activeReaders)*amp/st.reqRate)
+	size := int64(st.laneRate(l) * seconds)
+	if !st.hasTrack(TrackTCPv4) && l.rate > 0 && s.size > SmallFile {
+		size = max(size, NearSize*2)
+	}
+	return max(MinChunk, min(MaxSize, size))
 }
 
 // Ignore the slow tail for freight when enough measured healthy peers can
@@ -932,20 +994,15 @@ func (st *schedState) grant(out *[]Effect) {
 		}
 		clientBudget := SeekInitial + 2*min(s.sent, fair)
 		if !s.openRange && !s.backpressure {
-			// Start with a tight 32 MiB floor (16+16 MiB); widen once the client
-			// proves high-speed consumption (>= 25 MiB/s after >= 32 MiB) or on a
-			// connection-limited pool (freightFloor == 0) with no backlog.
-			pad := min(16*MiB, fair/8)
-			if s.ready-s.sent < FirstReserve && s.lastSlowWrite.IsZero() {
-				if s.sent >= 32*MiB && s.egressRate >= 25*MiB {
-					clientBudget = SeekInitial + 3*min(s.sent, fair)
-					pad = min(96*MiB, fair/4)
-				} else if st.freightFloor == 0 && st.capFill > 0 {
-					clientBudget = SeekInitial + 3*min(s.sent, fair)
+			if s.sent > 0 && s.slowWrites > 0 {
+				clientBudget = min(fair, 24*MiB+s.sent/3)
+			} else {
+				pad := min(128*MiB, fair/4)
+				if st.freightFloor == 0 && st.capFill > 0 {
 					pad = fair / 4
 				}
+				clientBudget = SeekInitial + 3*min(s.sent, fair) + pad
 			}
-			clientBudget += pad
 		}
 		prefix := s.ready
 		near := max(NearSize, int64(st.learnedRate*PermitLead.Seconds()))
@@ -1268,9 +1325,9 @@ func (st *schedState) steerReadAhead(demanding int) {
 		st.readScale = max(1, .95*st.readScale)
 		return
 	}
-	if st.learnedRate > 0 && st.readScale < 4 && !st.now.Before(st.nextReadProbe) {
+	if st.learnedRate > 0 && st.readScale < 6 && !st.now.Before(st.nextReadProbe) {
 		st.probeScale, st.probeUpstream, st.probeStarted = st.readScale, st.learnedRate, st.now
-		st.readScale = min(4, st.readScale*1.5)
+		st.readScale = min(6, st.readScale*1.5)
 	}
 }
 
@@ -1309,10 +1366,6 @@ func (st *schedState) reserveRescueLanes() {
 	}
 }
 
-func (st *schedState) longIdle() bool {
-	return st.tun.WarmFor > 0 && st.now.Sub(maxTime(st.started, st.idleSince)) >= st.tun.WarmFor
-}
-
 func (st *schedState) laneWarmScore(l *schedLane) float64 {
 	if l.retired || l.invalid || l.node.state == StateQuarantined {
 		return -1
@@ -1327,59 +1380,15 @@ func (st *schedState) laneWarmScore(l *schedLane) float64 {
 	return rate / max(.001, l.node.delay(st.tun, l.ready, 50).Seconds())
 }
 
-func (st *schedState) isLongIdleTopH3(target *schedLane) bool {
-	if target.Track == TrackTCPv4 || !target.ready || target.retired || target.invalid {
-		return false
-	}
-	if target.node.state == StateQuarantined || target.node.state == StateDegraded || target.node.state == StateHalfOpen {
-		return false
-	}
-	targetScore := st.laneWarmScore(target)
-	better := 0
-	seenTarget := false
-	for _, l := range st.lanes {
-		if l == target {
-			seenTarget = true
-			continue
-		}
-		if l.Track != target.Track || !l.ready || l.retired || l.invalid {
-			continue
-		}
-		if l.node.state == StateQuarantined || l.node.state == StateDegraded || l.node.state == StateHalfOpen {
-			continue
-		}
-		s := st.laneWarmScore(l)
-		if s > targetScore || (s == targetScore && !seenTarget) {
-			better++
-			if better >= LongIdleH3PerTrack {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // Body probes are optional, bounded public traffic. Limit each wave
 // by the measured line budget and never start one during a download.
 func (st *schedState) warmBytes(l *schedLane) int64 {
-	if st.tun.H3WarmBytes <= 0 || l.Track == TrackTCPv4 || len(st.live) > 0 || st.now.Before(st.coolUntil) || st.tun.WarmFor == 0 {
+	if st.tun.H3WarmBytes <= 0 || l.Track == TrackTCPv4 || len(st.live) > 0 || st.now.Before(st.coolUntil) || st.tun.WarmFor == 0 ||
+		st.tun.WarmFor > 0 && st.now.Sub(maxTime(st.started, st.idleSince)) >= st.tun.WarmFor {
 		return 0
 	}
 	if !l.lastBody.IsZero() && st.now.Sub(l.lastBody) < Keepalive {
 		return 0
-	}
-	if st.longIdle() {
-		if !st.isLongIdleTopH3(l) {
-			return 0
-		}
-		if !l.warmPrimedAt.IsZero() && st.now.Sub(l.warmPrimedAt) < LongIdleWarmPeriod {
-			return 0
-		}
-		n := min(st.tun.H3WarmBytes, MinSize)
-		if n < int64(ReadBuffer) {
-			return 0
-		}
-		return n
 	}
 	n := st.tun.H3WarmBytes
 	if st.capFill >= 3 {
@@ -1400,7 +1409,6 @@ func (st *schedState) warm(out *[]Effect) {
 		targetTCP /= 4
 		targetH3 /= 4
 	}
-	longIdle := st.longIdle()
 	ranked := append([]*schedLane(nil), st.lanes...)
 	slices.SortStableFunc(ranked, func(a, b *schedLane) int {
 		x, y := st.laneWarmScore(a), st.laneWarmScore(b)
@@ -1422,9 +1430,8 @@ func (st *schedState) warm(out *[]Effect) {
 				continue
 			}
 		} else {
-			topLong := longIdle && st.tun.H3WarmBytes > 0 && st.isLongIdleTopH3(l)
 			targetH3--
-			if targetH3 < 0 && !l.invalid && !topLong {
+			if targetH3 < 0 && !l.invalid {
 				continue
 			}
 		}
@@ -1454,6 +1461,6 @@ func (st *schedState) warm(out *[]Effect) {
 		l.probing = n > 0
 		l.warmBusy = true
 		l.invalid = false
-		*out = append(*out, Effect{Kind: efWarm, ID: l.ID, Rate: l.node.rate(st.tun), WarmBytes: n, SingleProbe: longIdle && n > 0, Reset: reset})
+		*out = append(*out, Effect{Kind: efWarm, ID: l.ID, Rate: l.node.rate(st.tun), WarmBytes: n, Reset: reset})
 	}
 }

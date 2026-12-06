@@ -83,8 +83,8 @@ func TestRC8PrimedH3OpeningAndElasticSteadyState(t *testing.T) {
 		if fb >= 550*time.Millisecond {
 			t.Fatalf("expected first byte < 550ms via primed H3, got %v", fb)
 		}
-		if h3OpeningCopies < 5 {
-			t.Fatalf("expected 5 primed H3 opening copies covering 0..4 MiB, got %d", h3OpeningCopies)
+		if h3OpeningCopies < 4 {
+			t.Fatalf("expected >=4 primed H3 full-span opening copies covering 0.25..4 MiB, got %d", h3OpeningCopies)
 		}
 		if idleH3AtT0 != 0 {
 			t.Fatalf("expected all 27 non-reserved H3 lanes dispatched once TCP is full, got idleH3@t0=%d", idleH3AtT0)

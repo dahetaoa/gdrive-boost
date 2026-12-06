@@ -13,10 +13,9 @@ const (
 	LearnPeriod               time.Duration = 2 * time.Second
 	AuthLimit                 time.Duration = 25 * time.Second
 	OpenListKeepaliveInterval time.Duration = 90 * time.Second
-	ProactiveRefreshLead      time.Duration = 10 * time.Minute
+	OpenListKeepaliveIdle     time.Duration = 20 * time.Minute
+	ProactiveRefreshLead      time.Duration = 8 * time.Minute
 	ProactiveRefreshCooldown  time.Duration = 30 * time.Second
-	BearerUnknownAgeTTL       time.Duration = 15 * time.Minute
-	BearerFreshTTL            time.Duration = 50 * time.Minute
 	DefaultLinkTTL            time.Duration = 40 * time.Minute
 	HeadPrefetchInterval      time.Duration = 250 * time.Millisecond
 	HeadPrefetchDedup         time.Duration = 5 * time.Second
@@ -46,16 +45,13 @@ const (
 	FirstReserve              int64         = 2 * spoolBlock
 	RetryBase                 time.Duration = 250 * time.Millisecond
 	RetryMax                  time.Duration = 4 * time.Second
-	Isolation                 time.Duration = 45 * time.Second
-	MaxIsolation              time.Duration = 10 * time.Minute
+	Isolation                 time.Duration = 15 * time.Second
+	MaxIsolation              time.Duration = 3 * time.Minute
 	Recover                   time.Duration = 2 * time.Second
-	WriterSlow                time.Duration = 30 * time.Millisecond
+	WriterSlow                time.Duration = 60 * time.Millisecond
 	WriterPause               time.Duration = 250 * time.Millisecond
-	ClientHorizon             time.Duration = 1500 * time.Millisecond
+	ClientHorizon             time.Duration = 2 * time.Second
 	Keepalive                 time.Duration = 25 * time.Second
-	LongIdleH3PerTrack        int           = 4
-	LongIdleWarmPeriod        time.Duration = 3 * Keepalive
-	LongIdleWarmTTL           time.Duration = 3*Keepalive + 15*time.Second
 	Shrink                    time.Duration = 15 * time.Minute
 	Reload                    time.Duration = 15 * time.Second
 	HeadSeed                  int64         = 256 << 10
@@ -114,11 +110,11 @@ func defaults() Tunables {
 		H3Header:       450 * time.Millisecond,
 		AdmitMin:       4,
 		PrefixMax:      32 * MiB,
-		TCPClamp:       2 * MiB,
-		H2Stream:       2 * MiB,
-		H2Floor:        512 << 10,
-		QUICStream:     1536 << 10,
-		QUICConn:       3 * MiB,
+		TCPClamp:       4 * MiB,
+		H2Stream:       3 * MiB,
+		H2Floor:        MiB,
+		QUICStream:     3 * MiB,
+		QUICConn:       6 * MiB,
 	}
 }
 

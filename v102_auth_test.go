@@ -84,9 +84,9 @@ func TestAuth401KeepsActive206StreamsFlowingZeroGap(t *testing.T) {
 			}
 			auth := r.Header.Get("Authorization")
 			if auth == tokV1 {
-				// Let prefix ranges (< 4 MiB) pass 206 validation and stream steadily;
-				// expire tokV1 for later ranges (>= 4 MiB) so 401 fires while 206 streams are in flight.
-				if s >= 4*MiB {
+				// Let prefix ranges (< 6 MiB) pass 206 validation and stream steadily;
+				// expire tokV1 for later ranges (>= 6 MiB) so 401 fires while 206 streams are in flight.
+				if s >= 6*MiB {
 					auth401Count.Add(1)
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
@@ -98,7 +98,8 @@ func TestAuth401KeepsActive206StreamsFlowingZeroGap(t *testing.T) {
 				if fl, ok := w.(http.Flusher); ok {
 					fl.Flush()
 				}
-				// Drip ranges >= 256 KiB steadily so they remain actively streaming across the 3s refresh window.
+				// Drip ranges >= 256 KiB steadily (> SlowRatio*TCPRate so no spurious rescue)
+				// while keeping 4..6 MiB actively streaming inside the 3s refresh window.
 				const step = 64 << 10
 				for pos := s; pos <= e; pos += step {
 					if r.Context().Err() != nil {
@@ -114,7 +115,11 @@ func TestAuth401KeepsActive206StreamsFlowingZeroGap(t *testing.T) {
 						fl.Flush()
 					}
 					if s >= HeadSeed && end <= e {
-						timer := time.NewTimer(55 * time.Millisecond)
+						delay := 30 * time.Millisecond
+						if s >= 4*MiB {
+							delay = 60 * time.Millisecond
+						}
+						timer := time.NewTimer(delay)
 						select {
 						case <-timer.C:
 						case <-r.Context().Done():
@@ -238,13 +243,12 @@ func TestAuth401KeepsActive206StreamsFlowingZeroGap(t *testing.T) {
 	assertRuntimeReleased(t, b)
 }
 
-func TestMountBearerTokenSyncAndProactiveRefresh(t *testing.T) {
-	t.Run("MountKeepaliveSyncAndLifetimeCap", func(t *testing.T) {
+func TestOpenListKeepaliveIdleSleepAndProactiveRefresh(t *testing.T) {
+	t.Run("KeepaliveActiveAnd20mIdleSleepWithBackoff", func(t *testing.T) {
 		var (
 			srvURL       string
 			mu           sync.Mutex
-			gdriveTok    = "Bearer mount-tok-gen1"
-			otherTok     = "Bearer other-mount-tok1"
+			failLinks    bool
 			linkCallPath []string
 		)
 
@@ -259,17 +263,18 @@ func TestMountBearerTokenSyncAndProactiveRefresh(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
 			linkCallPath = append(linkCallPath, body.Path)
-			tok := gdriveTok
-			if strings.HasPrefix(body.Path, "/OtherMount/") {
-				tok = otherTok
-			}
+			fail := failLinks
 			mu.Unlock()
+			if fail {
+				http.Error(w, "upstream down", http.StatusBadGateway)
+				return
+			}
 			fileID := strings.TrimPrefix(body.Path, "/")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 200,
 				"data": map[string]any{
 					"url":    srvURL + "/drive/v3/files/" + fileID + "?alt=media",
-					"header": map[string][]string{"Authorization": {tok}},
+					"header": map[string][]string{"Authorization": {"Bearer single-path-tok"}},
 				},
 			})
 		}))
@@ -280,84 +285,96 @@ func TestMountBearerTokenSyncAndProactiveRefresh(t *testing.T) {
 		b.apiClient = srv.Client()
 
 		now := time.Now()
+		// Without any real client access, keepalive and refreshRecentLinks must emit 0 OpenList calls.
 		linkA, err := b.getLink(context.Background(), "/GoogleDrive/show/ep01.mkv", false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Unknown-age first token must be conservatively capped at ~15m, never blindly +40m.
-		if linkA.ExpiresAt.After(now.Add(BearerUnknownAgeTTL + 5*time.Second)) {
-			t.Fatalf("unknown-age token TTL too long: %v", time.Until(linkA.ExpiresAt))
+		if linkA.ExpiresAt.Before(now.Add(DefaultLinkTTL-5*time.Second)) || linkA.ExpiresAt.After(now.Add(DefaultLinkTTL+5*time.Second)) {
+			t.Fatalf("expected DefaultLinkTTL (~40m), got %v", time.Until(linkA.ExpiresAt))
 		}
-		linkB, err := b.getLink(context.Background(), "/GoogleDrive/show/ep02.mkv", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !linkB.ExpiresAt.Equal(linkA.ExpiresAt) {
-			t.Fatalf("same-mount unchanged token should share conservative expiry: A=%v B=%v", linkA.ExpiresAt, linkB.ExpiresAt)
-		}
-		if _, err := b.getLink(context.Background(), "/OtherMount/other.mkv", false); err != nil {
-			t.Fatal(err)
-		}
-
-		// Force refresh while token is unchanged: must not blindly extend +40m.
-		linkA2, err := b.getLink(context.Background(), "/GoogleDrive/show/ep01.mkv", true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if linkA2.ExpiresAt.After(now.Add(BearerUnknownAgeTTL + 5*time.Second)) {
-			t.Fatalf("unchanged token refresh blindly extended TTL: %v", time.Until(linkA2.ExpiresAt))
-		}
-
-		// Keepalive before 90s must be a no-op.
 		mu.Lock()
-		callsBeforeEarly := len(linkCallPath)
+		callsInit := len(linkCallPath)
 		mu.Unlock()
-		b.keepaliveOpenList(time.Now().Add(30 * time.Second))
+		b.keepaliveOpenList(now.Add(OpenListKeepaliveInterval + time.Second))
 		b.background.Wait()
 		mu.Lock()
-		if len(linkCallPath) != callsBeforeEarly {
+		if len(linkCallPath) != callsInit {
+			mu.Unlock()
+			t.Fatalf("keepalive fired with no real client access")
+		}
+		mu.Unlock()
+
+		// Record real client access at now: early keepalive (<90s) is a no-op, >=90s fires once.
+		b.noteClientAccess(now)
+		b.keepaliveOpenList(now.Add(30 * time.Second))
+		b.background.Wait()
+		mu.Lock()
+		if len(linkCallPath) != callsInit {
 			mu.Unlock()
 			t.Fatalf("keepalive fired before 90s interval")
 		}
-		// Rotate OpenList token for /GoogleDrive and keep /OtherMount unchanged.
-		gdriveTok = "Bearer mount-tok-gen2"
-		callsBeforeKeepalive := len(linkCallPath)
 		mu.Unlock()
 
-		// Trigger 90s keepalive heartbeat: must call OpenList once on representative path
-		// and automatically sync the rotated Bearer token to both ep01 and ep02 in linkCache.
-		// First set ep01 as the most recently accessed /GoogleDrive path.
-		if _, err := b.getLink(context.Background(), "/GoogleDrive/show/ep01.mkv", false); err != nil {
-			t.Fatal(err)
-		}
-		keepaliveNow := time.Now().Add(OpenListKeepaliveInterval + time.Second)
-		b.keepaliveOpenList(keepaliveNow)
+		b.keepaliveOpenList(now.Add(OpenListKeepaliveInterval + time.Second))
 		b.background.Wait()
-
 		mu.Lock()
-		deltaCalls := append([]string(nil), linkCallPath[callsBeforeKeepalive:]...)
-		mu.Unlock()
-		if len(deltaCalls) != 1 || deltaCalls[0] != "/GoogleDrive/show/ep01.mkv" {
-			t.Fatalf("expected single keepalive call on representative path, got %d calls: %v", len(deltaCalls), deltaCalls)
+		if len(linkCallPath) != callsInit+1 || linkCallPath[callsInit] != "/GoogleDrive/show/ep01.mkv" {
+			got := append([]string(nil), linkCallPath[callsInit:]...)
+			mu.Unlock()
+			t.Fatalf("expected single keepalive call, got %v", got)
 		}
-
+		callsAfterKeepalive := len(linkCallPath)
+		// Verify RefreshAfter was retained on forced refresh (>= 15s) to prevent immediate repeat refresh.
 		b.linkCache.mu.Lock()
-		gotA := b.linkCache.entries["/GoogleDrive/show/ep01.mkv"]
-		gotB := b.linkCache.entries["/GoogleDrive/show/ep02.mkv"]
-		gotOther := b.linkCache.entries["/OtherMount/other.mkv"]
+		refreshed := b.linkCache.entries["/GoogleDrive/show/ep01.mkv"]
+		b.linkCache.mu.Unlock()
+		if refreshed.RefreshAfter.IsZero() || time.Until(refreshed.RefreshAfter) < 10*time.Second {
+			mu.Unlock()
+			t.Fatalf("expected RefreshAfter >= 15s after refresh, got %v", refreshed.RefreshAfter)
+		}
+		// Failure triggers exponential backoff (180s), suppressing another call at +91s.
+		failLinks = true
+		mu.Unlock()
+
+		b.keepaliveOpenList(now.Add(2*OpenListKeepaliveInterval + 2*time.Second))
+		b.background.Wait()
+		mu.Lock()
+		if len(linkCallPath) != callsAfterKeepalive+1 {
+			mu.Unlock()
+			t.Fatalf("expected failing keepalive attempt")
+		}
+		callsAfterFail := len(linkCallPath)
+		mu.Unlock()
+
+		b.keepaliveOpenList(now.Add(3*OpenListKeepaliveInterval + 3*time.Second))
+		b.background.Wait()
+		mu.Lock()
+		if len(linkCallPath) != callsAfterFail {
+			mu.Unlock()
+			t.Fatalf("keepalive ignored exponential backoff after failure")
+		}
+		failLinks = false
+		mu.Unlock()
+
+		// Once >= 20 minutes pass without real client access, BOTH keepaliveOpenList and
+		// refreshRecentLinks must make strictly 0 OpenList requests.
+		idleNow := now.Add(OpenListKeepaliveIdle + time.Second)
+		b.linkCache.mu.Lock()
+		entry := b.linkCache.entries["/GoogleDrive/show/ep01.mkv"]
+		entry.ExpiresAt = idleNow.Add(time.Minute)
+		entry.RefreshAfter = time.Time{}
+		b.linkCache.entries["/GoogleDrive/show/ep01.mkv"] = entry
 		b.linkCache.mu.Unlock()
 
-		_, tokA := extractBearerToken(gotA.Header)
-		_, tokB := extractBearerToken(gotB.Header)
-		_, tokOther := extractBearerToken(gotOther.Header)
-		if tokA != "mount-tok-gen2" || tokB != "mount-tok-gen2" {
-			t.Fatalf("mount Bearer token did not sync across cached entries on same mount")
-		}
-		if tokOther != "other-mount-tok1" {
-			t.Fatalf("different mount entry was unexpectedly modified")
-		}
-		if gotB.ExpiresAt.Before(time.Now().Add(BearerFreshTTL - time.Minute)) {
-			t.Fatalf("synced entry ExpiresAt not reset to fresh token window: %v", time.Until(gotB.ExpiresAt))
+		b.keepaliveOpenList(idleNow)
+		b.refreshRecentLinks(idleNow)
+		b.background.Wait()
+		mu.Lock()
+		afterIdle := len(linkCallPath)
+		mu.Unlock()
+		if afterIdle != callsAfterFail {
+			t.Fatalf("expected strictly 0 OpenList calls after 20m idle, got %d", afterIdle-callsAfterFail)
 		}
 	})
 
@@ -455,7 +472,7 @@ func TestMountBearerTokenSyncAndProactiveRefresh(t *testing.T) {
 		b.apiClient = srv.Client()
 		testLanes(b, srv.Client().Transport, 2)
 
-		// Seed linkCache with tokOld expiring in 5 minutes (< ProactiveRefreshLead = 10m),
+		// Seed linkCache with tokOld expiring in 5 minutes (< ProactiveRefreshLead = 8m),
 		// and mark RefreshAfter in the future so cache hit itself doesn't refresh before GET starts.
 		if _, err := b.getLink(context.Background(), "/GoogleDrive/movie.mkv", false); err != nil {
 			t.Fatal(err)
@@ -498,161 +515,14 @@ func TestMountBearerTokenSyncAndProactiveRefresh(t *testing.T) {
 		boostSrv.Close()
 		assertRuntimeReleased(t, b)
 	})
-
-	t.Run("ActiveSessionMountRotationSyncZero401", func(t *testing.T) {
-		const totalSz = 10 * MiB
-		payload := make([]byte, totalSz)
-		for i := range payload {
-			payload[i] = byte((i*23 + 9) & 0xff)
-		}
-		wantSum := sha256.Sum256(payload)
-
-		const (
-			tokOld = "Bearer mount-sync-old"
-			tokNew = "Bearer mount-sync-new"
-		)
-
-		var (
-			srvURL       string
-			auth401s     atomic.Int32
-			v2Reqs       atomic.Int32
-			ep2LinkCalls atomic.Int32
-			rotated      atomic.Bool
-			startedBody  = make(chan struct{})
-			startedOnce  sync.Once
-		)
-
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/api/fs/get":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": 200,
-					"data": map[string]any{"name": "ep02.mkv", "size": totalSz, "is_dir": false},
-				})
-			case "/api/fs/link":
-				var body struct {
-					Path string `json:"path"`
-				}
-				_ = json.NewDecoder(r.Body).Decode(&body)
-				if body.Path == "/GoogleDrive/ep02.mkv" {
-					ep2LinkCalls.Add(1)
-				}
-				tok := tokOld
-				if rotated.Load() {
-					tok = tokNew
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": 200,
-					"data": map[string]any{
-						"url":    srvURL + "/drive/v3/files/" + strings.TrimPrefix(body.Path, "/GoogleDrive/") + "?alt=media",
-						"header": map[string][]string{"Authorization": {tok}},
-					},
-				})
-			case "/api/fs/list":
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"content": []any{}}})
-			case "/drive/v3/files/ep02.mkv", "/download/drive/v3/files/ep02.mkv":
-				s, e, _, err := parseRange(r.Header.Get("Range"), totalSz)
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
-					return
-				}
-				auth := r.Header.Get("Authorization")
-				if auth != tokOld && auth != tokNew {
-					auth401s.Add(1)
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
-				}
-				if auth == tokNew {
-					v2Reqs.Add(1)
-				}
-				startedOnce.Do(func() { close(startedBody) })
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, totalSz))
-				w.Header().Set("Content-Length", strconv.FormatInt(e-s+1, 10))
-				w.WriteHeader(http.StatusPartialContent)
-				const step = 128 << 10
-				for pos := s; pos <= e; pos += step {
-					end := min(pos+step, e+1)
-					if _, werr := w.Write(payload[pos:end]); werr != nil {
-						return
-					}
-					if fl, ok := w.(http.Flusher); ok {
-						fl.Flush()
-					}
-					time.Sleep(15 * time.Millisecond)
-				}
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-		srvURL = srv.URL
-
-		b := makeTestBooster(t, Config{
-			OpenListAPI:   srv.URL,
-			WindowBytes:   24 * MiB,
-			ResidentBytes: 12 * MiB,
-			GlobalResCap:  16 * MiB,
-			MaxSlots:      16,
-			SpecSlots:     4,
-			TCPWorkers:    2,
-			H3v4Workers:   0,
-			H3v6Workers:   0,
-		})
-		b.apiClient = srv.Client()
-		testLanes(b, srv.Client().Transport, 2)
-
-		// Pre-warm ep02 with tokOld and long expiry (40m) so expiry-based refresh will NOT trigger.
-		if _, err := b.getLink(context.Background(), "/GoogleDrive/ep02.mkv", false); err != nil {
-			t.Fatal(err)
-		}
-		b.linkCache.mu.Lock()
-		entry := b.linkCache.entries["/GoogleDrive/ep02.mkv"]
-		entry.ExpiresAt = time.Now().Add(40 * time.Minute)
-		b.linkCache.entries["/GoogleDrive/ep02.mkv"] = entry
-		b.linkCache.mu.Unlock()
-
-		boostSrv := httptest.NewServer(b)
-		defer boostSrv.Close()
-
-		// Once ep02 begins streaming, rotate the mount token via sibling ep01.
-		go func() {
-			<-startedBody
-			rotated.Store(true)
-			_, _ = b.getLink(context.Background(), "/GoogleDrive/ep01.mkv", true)
-		}()
-
-		resp, err := http.Get(boostSrv.URL + "/GoogleDrive/ep02.mkv")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil || len(body) != totalSz {
-			t.Fatalf("download failed: len=%d err=%v", len(body), err)
-		}
-		if sha256.Sum256(body) != wantSum {
-			t.Fatalf("SHA-256 mismatch during mount-sync proactive refresh")
-		}
-		if auth401s.Load() != 0 {
-			t.Fatalf("expected 0 401s, got %d", auth401s.Load())
-		}
-		if v2Reqs.Load() == 0 {
-			t.Fatalf("expected active ep02 download to pick up mount-rotated token seamlessly")
-		}
-		if calls := ep2LinkCalls.Load(); calls != 1 {
-			t.Fatalf("expected ep02 to reuse synced mount token without extra /api/fs/link calls, got %d calls", calls)
-		}
-
-		boostSrv.Close()
-		assertRuntimeReleased(t, b)
-	})
 }
 
-func TestOpenListPrefetchDirSiblingsLargeDirAndSpacing(t *testing.T) {
+func TestOpenListPrefetchDirSiblingsSinglePageAndNoMetaOverwrite(t *testing.T) {
 	var (
 		srvURL     string
 		mu         sync.Mutex
 		gotPerPage int
+		gotPages   []int
 		linkTimes  []time.Time
 		linkPaths  []string
 	)
@@ -677,6 +547,7 @@ func TestOpenListPrefetchDirSiblingsLargeDirAndSpacing(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
 			gotPerPage = body.PerPage
+			gotPages = append(gotPages, body.Page)
 			mu.Unlock()
 			end := min(len(items), body.PerPage)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -709,30 +580,45 @@ func TestOpenListPrefetchDirSiblingsLargeDirAndSpacing(t *testing.T) {
 	b := makeTestBooster(t, Config{OpenListAPI: srv.URL})
 	b.apiClient = srv.Client()
 
+	// Seed an existing unexpired metaCache entry (even past FreshUntil) to verify /api/fs/list never overwrites it.
+	b.metaCache.mu.Lock()
+	b.metaCache.entries["/GoogleDrive/Series/ep41.mkv"] = cachedMeta{
+		Name:       "ep41.mkv",
+		Size:       100 * MiB,
+		ETag:       `"authoritative-etag"`,
+		FreshUntil: time.Now().Add(-time.Minute),
+		ExpiresAt:  time.Now().Add(30 * time.Minute),
+	}
+	b.metaCache.mu.Unlock()
+
 	b.prefetchDirSiblings("/GoogleDrive/Series/ep40.mkv")
 	b.background.Wait()
 
 	mu.Lock()
 	defer mu.Unlock()
-	if gotPerPage != 100 {
-		t.Fatalf("expected per_page=100, got %d", gotPerPage)
+	if gotPerPage != 64 || len(gotPages) != 1 || gotPages[0] != 1 {
+		t.Fatalf("expected single page 1 with per_page=64, got per_page=%d pages=%v", gotPerPage, gotPages)
 	}
 	want := []string{
 		"/GoogleDrive/Series/ep41.mkv",
 		"/GoogleDrive/Series/ep42.mkv",
-		"/GoogleDrive/Series/ep43.mkv",
-		"/GoogleDrive/Series/ep44.mkv",
 	}
 	if len(linkPaths) != len(want) {
-		t.Fatalf("expected %d sibling prefetches, got %d: %v", len(want), len(linkPaths), linkPaths)
+		t.Fatalf("expected %d forward sibling prefetches, got %d: %v", len(want), len(linkPaths), linkPaths)
 	}
 	for i, w := range want {
 		if linkPaths[i] != w {
 			t.Fatalf("sibling[%d] = %q, want %q", i, linkPaths[i], w)
 		}
 	}
-	if span := linkTimes[len(linkTimes)-1].Sub(linkTimes[0]); span < 250*time.Millisecond {
-		t.Fatalf("expected gentle ~100ms spacing across 4 sibling prefetches, total span was %v", span)
+	if span := linkTimes[len(linkTimes)-1].Sub(linkTimes[0]); span < 80*time.Millisecond {
+		t.Fatalf("expected gentle ~100ms spacing across sibling prefetches, total span was %v", span)
+	}
+	b.metaCache.mu.Lock()
+	gotMeta := b.metaCache.entries["/GoogleDrive/Series/ep41.mkv"]
+	b.metaCache.mu.Unlock()
+	if gotMeta.ETag != `"authoritative-etag"` {
+		t.Fatalf("/api/fs/list overwrote unexpired metaCache entry: got ETag=%q", gotMeta.ETag)
 	}
 }
 

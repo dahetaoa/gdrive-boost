@@ -10,6 +10,7 @@ import (
 
 // Only media RoundTrips enter this queue. Failed and canceled requests keep their charge.
 const minuteLimit = 1350
+const rescueMinuteLimit = 1280
 const lifelineInterval = 10 * time.Second
 
 var errSpecSuppressed = errors.New("low remaining Drive quota")
@@ -18,6 +19,7 @@ type wirePriority uint8
 
 const (
 	wireHead wirePriority = iota
+	wireRescue
 	wireNormal
 	wireSpec
 )
@@ -42,6 +44,7 @@ type requestBudget struct {
 	minutePeak         int
 	quotaEpoch         time.Time
 	fallbackDelay      time.Duration
+	exactQuotaUntil    bool
 }
 
 func (b *requestBudget) expire(now time.Time) {
@@ -51,11 +54,12 @@ func (b *requestBudget) expire(now time.Time) {
 	}
 	b.times = b.times[i:]
 }
-func (b *requestBudget) pressure(now, hold time.Time) (bool, time.Time) {
+func (b *requestBudget) pressure(now, hold time.Time) (bool, bool, time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.expire(now)
-	return now.Before(b.blockedUntil) || len(b.times)*10 >= minuteLimit*7, maxTime(hold, b.blockedUntil)
+	cooling := now.Before(b.blockedUntil)
+	return cooling || len(b.times)*10 >= minuteLimit*7, cooling || len(b.times) >= rescueMinuteLimit, maxTime(hold, b.blockedUntil)
 }
 
 // Sample time under mu so starts stay in chronological order.
@@ -64,12 +68,15 @@ func (b *requestBudget) admitLocked(now time.Time, priority wirePriority) (time.
 	if priority == wireSpec && (now.Before(b.blockedUntil) || len(b.times)*10 >= minuteLimit*7) {
 		return 0, errSpecSuppressed
 	}
+	if priority == wireRescue && (now.Before(b.blockedUntil) || len(b.times) >= rescueMinuteLimit) {
+		return 0, errSpecSuppressed
+	}
 	if len(b.times) >= minuteLimit {
 		return b.times[0].Add(time.Minute).Sub(now), nil
 	}
 	step := time.Duration(float64(time.Second) / b.rate)
 	if now.Before(b.blockedUntil) {
-		if priority != wireHead {
+		if priority != wireHead || (b.exactQuotaUntil && b.blockedUntil.Sub(now) <= 70*time.Second) {
 			return b.blockedUntil.Sub(now), nil
 		}
 		if now.Before(b.lifelineNext) {
@@ -77,6 +84,7 @@ func (b *requestBudget) admitLocked(now time.Time, priority wirePriority) (time.
 		}
 		b.lifelineNext = now.Add(max(step, lifelineInterval))
 	} else {
+		b.exactQuotaUntil = false
 		first := b.next.Add(-time.Duration(max(1, b.burst)-1) * step)
 		if now.Before(first) {
 			return first.Sub(now), nil
@@ -162,9 +170,9 @@ func (b *requestBudget) waitFor(ctx context.Context, session uint64, offset int6
 		var timer *time.Timer
 		var clock <-chan time.Time
 		now := time.Now()
-		if w.class() == wireSpec {
+		if cls := w.class(); cls == wireSpec || cls == wireRescue {
 			b.expire(now)
-			if now.Before(b.blockedUntil) || len(b.times)*10 >= minuteLimit*7 {
+			if now.Before(b.blockedUntil) || (cls == wireSpec && len(b.times)*10 >= minuteLimit*7) || (cls == wireRescue && len(b.times) >= rescueMinuteLimit) {
 				return errSpecSuppressed
 			}
 		}
@@ -226,8 +234,9 @@ func (b *requestBudget) quotaRejected(sent time.Time, retry time.Duration, until
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
-	if until.After(now) {
-		retry = max(retry, until.Sub(now))
+	exact := !until.IsZero() && until.After(now) && until.Sub(now) >= retry
+	if exact {
+		retry = until.Sub(now)
 	}
 	if b.quotaEpoch.IsZero() || !sent.Before(b.blockedUntil) {
 		b.lifelineNext = now.Add(lifelineInterval)
@@ -239,8 +248,12 @@ func (b *requestBudget) quotaRejected(sent time.Time, retry time.Duration, until
 		if retry <= 0 {
 			retry = b.fallbackDelay
 		}
+		b.exactQuotaUntil = false
 	}
 	if retry > 0 {
+		if !now.Add(retry).Before(b.blockedUntil) {
+			b.exactQuotaUntil = exact
+		}
 		b.holdLocked(now, retry)
 	}
 	return max(0, b.blockedUntil.Sub(now))

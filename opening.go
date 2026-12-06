@@ -6,29 +6,25 @@ import (
 )
 
 const openingFront = 64 * MiB
-const seamMid = openingFront + 16*MiB
-const seamEnd = openingFront + 48*MiB
-const seamSent = 96 * MiB
-const openingFocusWindow = 1200 * time.Millisecond
+const openingH3Cap int64 = 12 * MiB
+const seamEnd = openingFront + 16*MiB
 const openingQuiet = 250 * time.Millisecond
 const bodyFresh = 30 * time.Second
 
 func openingProtected(s *schedSession, p *interval) bool {
-	return p.span.Lo < openingFront || (s.sent < seamSent && p.span.Lo < seamEnd)
+	return p.span.Lo < seamEnd && s.sent < openingFront
 }
 
-// Fine-grained prefix chunks: 0..2 MiB (0.25 + 0.5 + 0.5 + 0.75 = 4 pieces),
-// 2..16 MiB (14 x 1.0 MiB), 16..64 MiB (32 x 1.5 MiB) = 50 pieces total.
+// Prefix chunks: 0..8 MiB (0.25 + 0.75 + 7 x 1.0 = 9 pieces),
+// 8..64 MiB (28 x 2.0 MiB) = 37 pieces total.
 func coldPiece(index int) int64 {
 	switch {
-	case index < 2:
-		return 512 << 10
-	case index == 2:
+	case index == 0:
 		return 768 << 10
-	case index < 17:
+	case index < 8:
 		return MiB
 	default:
-		return 3 * MiB / 2
+		return NearSize
 	}
 }
 
@@ -38,11 +34,7 @@ func (st *schedState) freshBody(l *schedLane) bool {
 	return l.ready && !l.invalid && !l.lastBody.IsZero() && st.now.Sub(l.lastBody) < bodyFresh
 }
 func (st *schedState) warmPrimed(l *schedLane) bool {
-	ttl := 2 * Keepalive
-	if st.longIdle() || l.warmLongIdle {
-		ttl = LongIdleWarmTTL
-	}
-	return l.ready && !l.invalid && !l.warmPrimedAt.IsZero() && st.now.Sub(l.warmPrimedAt) < ttl
+	return l.ready && !l.invalid && !l.warmPrimedAt.IsZero() && st.now.Sub(l.warmPrimedAt) < 2*Keepalive
 }
 func (st *schedState) fastPrimed(l *schedLane) bool {
 	return st.warmPrimed(l) && (l.warmRate == 0 || l.warmRate >= H3Rate/2) && (l.openingRate == 0 || l.openingRate >= H3Rate/2)
@@ -109,10 +101,11 @@ func (st *schedState) pickOpeningH3(p *interval, h3Cap int64, excludeIP string, 
 }
 
 func (st *schedState) openingCopy(s *schedSession, p *interval, out *[]Effect) {
-	if st.specClosed || st.specs >= st.lim.specs || st.active >= st.lim.slots || st.tokens < 1 || p.span.Hi > SmallFile || !st.hasTrack(TrackH3v4) {
+	headRace := p.span.Lo == 0 && !st.now.Before(st.coolUntil) && !st.rescueClosed
+	if (st.specClosed && !headRace) || st.specs >= st.lim.specs || st.active >= st.lim.slots || st.tokens < 1 || p.span.Hi > openingH3Cap || (!st.hasTrack(TrackH3v4) && !st.hasTrack(TrackH3v6)) {
 		return
 	}
-	h3Cap := SmallFile
+	h3Cap := openingH3Cap
 	if st.tokens <= 80 || st.tun.Resident <= SmallResident || st.lim.specs < 16 {
 		h3Cap = 4 * MiB
 	}
@@ -132,7 +125,7 @@ func (st *schedState) openingCopy(s *schedSession, p *interval, out *[]Effect) {
 	st.start(s, p, best, true, true, out)
 	// Race a second H3 connection on a distinct IP (preferring the other H3 IP family)
 	// for the 0..256 KiB head piece so a single slow QUIC stream never stalls fb_ms.
-	if p.span.Lo == 0 && !st.specClosed && st.specs < st.lim.specs && st.active < st.lim.slots && st.tokens >= 1 {
+	if p.span.Lo == 0 && (!st.specClosed || headRace) && st.specs < st.lim.specs && st.active < st.lim.slots && st.tokens >= 1 {
 		otherTrack := TrackH3v6
 		if best.Track == TrackH3v6 {
 			otherTrack = TrackH3v4
@@ -247,7 +240,7 @@ func (st *schedState) repairOpening(s *schedSession, a *schedAttempt, out *[]Eff
 		mark(rescueNoPermit)
 		return false
 	}
-	if st.specClosed || st.now.Before(st.coolUntil) || st.specs >= st.lim.specs || st.active >= st.lim.slots || st.tokens < 1 {
+	if (st.specClosed && (!frontier || st.rescueClosed)) || st.now.Before(st.coolUntil) || st.specs >= st.lim.specs || st.active >= st.lim.slots || st.tokens < 1 {
 		mark(rescueNoSlotOrToken)
 		return false
 	}

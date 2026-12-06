@@ -31,17 +31,27 @@ func TestQuotaWindowAndHeadLifeline(t *testing.T) {
 		t.Fatal(b.blockedUntil, until)
 	}
 	at := now.Add(11 * time.Second)
-	if d, err := b.admitLocked(at, wireHead); d != 0 || err != nil {
+	// Exact QuotaUntil <= 70s suppresses premature lifeline probes; waits cleanly for window end.
+	if d, err := b.admitLocked(at, wireHead); d != until.Sub(at) || err != nil {
 		t.Fatal(d, err)
-	}
-	if d, _ := b.admitLocked(at, wireHead); d != lifelineInterval {
-		t.Fatal(d)
 	}
 	if d, _ := b.admitLocked(at, wireNormal); d != until.Sub(at) {
 		t.Fatal(d)
 	}
 	if _, err := b.admitLocked(at, wireSpec); !errors.Is(err, errSpecSuppressed) {
 		t.Fatal(err)
+	}
+	if _, err := b.admitLocked(at, wireRescue); !errors.Is(err, errSpecSuppressed) {
+		t.Fatal(err)
+	}
+	// Without exact QuotaUntil (only Retry-After), wireHead keeps 10s lifeline probe.
+	noExact := requestBudget{burst: 150, rate: 20}
+	noExact.quotaRejected(now, 40*time.Second, time.Time{})
+	if d, err := noExact.admitLocked(at, wireHead); d != 0 || err != nil {
+		t.Fatal(d, err)
+	}
+	if d, _ := noExact.admitLocked(at, wireHead); d != lifelineInterval {
+		t.Fatal(d)
 	}
 	fallback := requestBudget{rate: 20, burst: 150}
 	fallback.quotaRejected(now, 0, time.Time{})
@@ -212,14 +222,9 @@ func TestWarmPeriodModesAndPublicAccounting(t *testing.T) {
 		t.Fatal("warm period ended early")
 	}
 	st.now = st.now.Add(time.Minute)
-	if st.warmBytes(l) != MinSize {
-		t.Fatalf("expected long-idle micro-warm MinSize (256 KiB), got %d", st.warmBytes(l))
-	}
-	l.warmPrimedAt = st.now
 	if st.warmBytes(l) != 0 {
-		t.Fatal("long-idle micro-warm repeated within 3*Keepalive")
+		t.Fatalf("expected strictly 0 warmBytes past WarmFor, got %d", st.warmBytes(l))
 	}
-	l.warmPrimedAt = time.Time{}
 	st.tun.WarmFor = -time.Second
 	if st.warmBytes(l) != 512<<10 {
 		t.Fatal("always-on is cold")
